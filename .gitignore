@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+# Never commit a rendered config: it can name BW_MASTER_PW_CMD and BW_BIN.
+config.env
+*.env

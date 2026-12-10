@@ -20,7 +20,8 @@ Secure runtime access to a self-hosted Bitwarden/Vaultwarden vault for agents.
    never plaintext anywhere. Fetch at runtime.
 2. **Use `bw-secrets run`, not `get`.** If a secret reaches stdout, it reaches
    your tool output, the transcript, and the model's context. `run` hands the
-   value to a child process and prints nothing.
+   value to a child process and prints nothing. Printing from `get`/`env` needs
+   an explicit `--print` — a TTY is not a permission (ptys are everywhere).
 3. **Never put a secret on a command line.** Not in `curl -H "…$TOKEN"`, not in
    `ssh -p`, not in `docker login -p`. argv is world-readable in `ps`. Expand
    `$BW_SECRET` *inside* a shell the child runs.
@@ -29,7 +30,9 @@ Secure runtime access to a self-hosted Bitwarden/Vaultwarden vault for agents.
 5. **Look items up by id, never by name** — em-dash names cause silent 0-byte
    responses from `bw get item`. `bw-secrets` handles this internally.
 6. **No session token on disk or argv.** `bw-secrets` keeps it in-process and
-   passes it to `bw` through `BW_SESSION`.
+   passes it to `bw` through `BW_SESSION`. A `run` child does **not** inherit
+   the session, the password, or the password command — only the one secret you
+   asked for. `--pass-env` is the deliberate opt-out.
 7. **Never print part of a secret to prove you fetched it.** Prefix/suffix
    fragments are still disclosure. Check the exit code, the byte length, or a
    hash.
@@ -41,7 +44,7 @@ Secure runtime access to a self-hosted Bitwarden/Vaultwarden vault for agents.
 bw-secrets run <name> [field] [--collection <name>] [--all|--personal] \
             [--as VAR] [--stdin] -- <command> [args...]
 
-# Print a secret — refused on a non-TTY unless --print
+# Print a secret — --print is required, always
 bw-secrets get <name> [field] [--collection <name>] [--print]
 bw-secrets get <name> json --print
 
@@ -73,7 +76,7 @@ bw-secrets sync | status | unlock | --version
 | `0` | Found — printed, or handed to the child process |
 | `1` | Not found / error |
 | `2` | Ambiguous match — refine the search |
-| `3` | Refused: would have printed a secret to a non-TTY stdout |
+| `3` | Refused: would have printed a secret without `--print` |
 
 Exit `3` is not a failure to fix by adding `--print`. Rework the call as `run`.
 
@@ -89,6 +92,9 @@ bw-secrets run "some-personal-item" --personal username -- ./script.sh
 Org membership is determined by `collectionIds` intersecting the org's
 collection IDs — NOT by `item.organizationId`, which is null on items created
 via `bw create item`.
+
+If `BW_ORG_ID` is unset, "org" scope covers every collection the account can
+see and says so on stderr — set it.
 
 **The helper filter grants nothing and denies nothing.** The account can read
 whatever Bitwarden has granted it, in every org and in its own personal vault.
@@ -126,13 +132,18 @@ bw-secrets run "docker-hub" --stdin -- \
 
 ### Several fields of one item
 
+Run the tool once per field — each invocation injects one value into its own
+child. Never write a secret to a file to move it between commands, not even
+`/tmp`:
+
 ```bash
-bw-secrets run "my-server" username -- sh -c 'printf %s "$BW_SECRET" > /tmp/u'
+USER=$(bw-secrets run "my-server" username -- sh -c 'printf %s "$BW_SECRET"')
+bw-secrets run "my-server" -- sh -c \
+  'SSHPASS="$BW_SECRET" exec sshpass -e ssh '"$USER"'@host.example.com'
 ```
 
-Prefer two separate `run` invocations over nesting one inside another. The value
-stays out of the parent's argv either way; the second form only avoids quoting
-surgery.
+The username is metadata, so holding it in a variable is fine; the password
+never leaves the child's environment.
 
 ### From Python
 
@@ -192,7 +203,12 @@ path, hand the path to the process, and delete it on exit.
 | `ERROR: no items found matching 'X'` | Item doesn't exist, or is in another scope | `bw-secrets list X --all` to search everything |
 | `ERROR: ambiguous match for 'X'` (exit 2) | Multiple items match | Add `--collection <name>` or refine the name |
 | `ERROR: collection 'X' not found` | Wrong collection name | `bw-secrets org collections` |
-| `ERROR: refusing to print a secret to a non-TTY stdout` (exit 3) | `get`/`env` with piped stdout | Use `run <name> -- <cmd>`; `--print` only for a human terminal |
+| `ERROR: refusing to print a secret without --print` (exit 3) | `get`/`env` were called without `--print` | Use `run <name> -- <cmd>`; `--print` only when a human must see the value |
+| `ERROR: no item named exactly 'X'. Similar: …` | substring match without `--fuzzy` | Use the exact item name, or add `--fuzzy` |
+| `ERROR: field 'X' … is empty` | The field is absent on that item | Fix the field name; `--allow-empty` only if a blank value is genuinely wanted |
+| `ERROR: the live session belongs to <url>` | `BW_SESSION` is for another vault | Unlock against `BW_SERVER`, or correct `BW_SERVER` |
+| `ERROR: --as LD_PRELOAD is not allowed` | The name would feed the secret to a loader or shell | Use a plain variable name such as `MY_TOKEN` |
+| `WARNING: bw sync failed` | Network/credentials problem; cached data used | Values may be stale — fix connectivity and rerun |
 | `ERROR: no master password source and no unlocked session` | Nothing to unlock with | Set `BW_MASTER_PW_CMD` (recommended), export `BW_SESSION`, or run with a TTY |
 | `WARNING: reading the master password from a plaintext file` | `BW_MASTER_PW_FILE` in use | Move the secret behind `BW_MASTER_PW_CMD` and delete the file |
 | `bw: command not found` | Not on PATH | Install the Bitwarden CLI and add it to PATH |
@@ -203,5 +219,5 @@ path, hand the path to the process, and delete it on exit.
 
 Repo: `agent/secrets/bw-for-agents` (self-hosted GitLab).
 Single-file tool: `bw-secrets` (pure Python 3, stdlib only).
-Tests: `python3 tests/test_bw_secrets.py` (offline, mocked `bw`).
+Tests: `python3 tests/test_bw_secrets.py` (50 offline tests, mocked `bw`).
 Install: `./install.sh` → `~/.local/bin/bw-secrets`.

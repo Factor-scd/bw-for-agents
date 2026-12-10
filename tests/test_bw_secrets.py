@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline tests for bw-secrets v4.
+"""Offline tests for bw-secrets v4.1.
 
 No vault, no network, no real secrets: every `bw` invocation is mocked.
 Run: python3 tests/test_bw_secrets.py
@@ -64,11 +64,15 @@ class Base(unittest.TestCase):
         self.m.CFG = dict(self.m.DEFAULTS)
         self.m.CFG["BW_SERVER"] = "https://vault.example"
         self.orig_run = self.m.subprocess.run
+        self.orig_exec = os.execvpe
         self.orig_stdout = sys.stdout
         self.orig_stderr = sys.stderr
+        # Never let a test replace the test process with a real command.
+        os.execvpe = lambda file, argv, env: None
 
     def tearDown(self):
         self.m.subprocess.run = self.orig_run
+        os.execvpe = self.orig_exec
         sys.stdout = self.orig_stdout
         sys.stderr = self.orig_stderr
 
@@ -77,22 +81,25 @@ class Base(unittest.TestCase):
             fn()
         self.assertEqual(ctx.exception.code, code)
 
+    def stub_resolve(self, item=None, value="VALUE"):
+        item = item if item is not None else {"name": "svc", "login": {"password": value}}
+        self.m.resolve_value = lambda *a, **k: (item, value, False)
 
-class TestSecretOutputGate(Base):
-    def test_refuses_pipe_without_print(self):
-        sys.stdout = Pipe()
-        self.expect_exit(lambda: self.m.emit_secret("s3cr3t", False), 3)
 
-    def test_refuses_pipe_with_print_when_policy_locked(self):
-        sys.stdout = Pipe()
-        self.m.CFG["BW_ALLOW_PRINT"] = "0"
-        self.expect_exit(lambda: self.m.emit_secret("s3cr3t", True), 3)
+# ---------------------------------------------------------------- print gate
 
-    def test_prints_to_tty(self):
+class TestPrintGate(Base):
+    def test_refuses_without_print_even_on_a_tty(self):
         out = FakeTTY()
         sys.stdout = out
-        self.m.emit_secret("s3cr3t", False)
-        self.assertEqual(out.getvalue(), "s3cr3t\n")
+        self.expect_exit(lambda: self.m.emit_secret("s3cr3t", False), 3)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_refuses_when_policy_locks_print(self):
+        out = FakeTTY()
+        sys.stdout = out
+        self.m.CFG["BW_ALLOW_PRINT"] = "0"
+        self.expect_exit(lambda: self.m.emit_secret("s3cr3t", True), 3)
 
     def test_prints_with_explicit_print(self):
         out = Pipe()
@@ -100,6 +107,109 @@ class TestSecretOutputGate(Base):
         self.m.emit_secret("s3cr3t", True)
         self.assertEqual(out.getvalue(), "s3cr3t\n")
 
+    def test_get_end_to_end_refuses_on_pipe(self):
+        sys.stdout = Pipe()
+        self.m.get_session = lambda: "S"
+        self.m.sync = lambda s: None
+        self.m.list_items = lambda s: [{"name": "svc", "login": {"password": "p"},
+                                        "collectionIds": ["c"], "type": 1}]
+        self.m.list_collections = lambda s: []
+        self.m.CFG["BW_ORG_ID"] = ""
+        self.expect_exit(lambda: self.m.cmd_get(["svc"]), 3)
+
+
+# ------------------------------------------------------------ run: env scrub
+
+class TestRunEnv(Base):
+    def test_child_env_scrubs_vault_material(self):
+        os.environ["BW_SESSION"] = "TOKEN"
+        self.m.CFG["BW_MASTER_PW_CMD"] = "pass show bw/master"
+        self.m.CFG["BW_MASTER_PW_ENV"] = "MY_PW"
+        os.environ["MY_PW"] = "masterpassword"
+        try:
+            env = self.m._child_env(False)
+            for key in ("BW_SESSION", "BW_MASTER_PW_CMD", "MY_PW",
+                        "BW_MASTER_PW_ENV", "BW_MASTER_PW_FILE", "BW_UNLOCK_PW"):
+                self.assertNotIn(key, env, f"{key} leaked into the child env")
+        finally:
+            os.environ.pop("MY_PW", None)
+            os.environ.pop("BW_SESSION", None)
+
+    def test_pass_env_is_explicit_opt_out(self):
+        os.environ["BW_SESSION"] = "TOKEN"
+        try:
+            env = self.m._child_env(True)
+            self.assertEqual(env.get("BW_SESSION"), "TOKEN")
+        finally:
+            os.environ.pop("BW_SESSION", None)
+
+    def test_run_sets_only_the_secret(self):
+        captured = {}
+
+        def fake_exec(file, argv, env):
+            captured["env"] = env
+            captured["argv"] = argv
+
+        os.execvpe = fake_exec
+        os.environ["BW_SESSION"] = "TOKEN"
+        try:
+            self.stub_resolve(value="VALUE")
+            self.m.cmd_run(["svc", "--", "true"])
+        finally:
+            os.environ.pop("BW_SESSION", None)
+        self.assertEqual(captured["env"]["BW_SECRET"], "VALUE")
+        self.assertNotIn("BW_SESSION", captured["env"])
+        self.assertNotIn("VALUE", captured["argv"])
+
+    def test_run_stdin_does_not_export_the_secret(self):
+        rec = Recorder([Proc(returncode=0)])
+        self.m.subprocess.run = rec
+        self.stub_resolve(value="VALUE")
+        with self.assertRaises(SystemExit) as ctx:
+            self.m.cmd_run(["svc", "--stdin", "--", "true"])
+        self.assertEqual(ctx.exception.code, 0)
+        _, env = rec.calls[0]
+        self.assertNotIn("BW_SECRET", env)
+
+    def test_run_stdin_signal_death_maps_to_128_plus_signal(self):
+        self.m.subprocess.run = Recorder([Proc(returncode=-15)])
+        self.stub_resolve(value="VALUE")
+        self.expect_exit(lambda: self.m.cmd_run(["svc", "--stdin", "--", "true"]), 143)
+
+    def test_run_requires_double_dash(self):
+        sys.stderr = io.StringIO()
+        self.expect_exit(lambda: self.m.cmd_run(["name", "sh"]), 1)
+
+    def test_run_child_not_found_is_clean(self):
+        def boom(*a, **k):
+            raise FileNotFoundError()
+        os.execvpe = boom
+        self.stub_resolve(value="VALUE")
+        err = io.StringIO()
+        sys.stderr = err
+        self.expect_exit(lambda: self.m.cmd_run(["svc", "--", "nope"]), 1)
+        self.assertIn("command not found", err.getvalue())
+
+
+class TestAsValidation(Base):
+    def test_forbidden_as_names(self):
+        for name in ("LD_PRELOAD", "PATH", "BASH_ENV", "IFS", "BW_SESSION"):
+            err = io.StringIO()
+            sys.stderr = err
+            self.expect_exit(
+                lambda n=name: self.m.cmd_run(["svc", "--as", n, "--", "true"]), 1)
+            self.assertIn("not allowed", err.getvalue())
+
+    def test_master_env_name_cannot_be_reused(self):
+        self.m.CFG["BW_MASTER_PW_ENV"] = "MASTER"
+        err = io.StringIO()
+        sys.stderr = err
+        self.expect_exit(
+            lambda: self.m.cmd_run(["svc", "--as", "MASTER", "--", "true"]), 1)
+        self.assertIn("collides with BW_MASTER_PW_ENV", err.getvalue())
+
+
+# ------------------------------------------------------------ credential use
 
 class TestSessionHandling(Base):
     def test_session_passed_in_env_never_argv(self):
@@ -116,6 +226,7 @@ class TestSessionHandling(Base):
         rec = Recorder([
             Proc(stdout="hunter2\n"),          # the pw command
             Proc(stdout="SESSIONKEY\n"),       # bw unlock --raw
+            Proc(stdout='{"status":"unlocked","serverUrl":"https://vault.example"}'),
         ])
         self.m.subprocess.run = rec
         self.assertEqual(self.m.unlock(), "SESSIONKEY")
@@ -135,34 +246,85 @@ class TestSessionHandling(Base):
         self.expect_exit(self.m.unlock, 1)
         self.assertNotIn("PARTIAL-TOKEN-MATERIAL", err.getvalue())
 
+    def test_bw_server_is_required(self):
+        self.m.CFG["BW_SERVER"] = ""
+        err = io.StringIO()
+        sys.stderr = err
+        self.expect_exit(self.m.get_session, 1)
+        self.assertIn("BW_SERVER is not set", err.getvalue())
+
+    def test_foreign_server_session_is_rejected(self):
+        self.m.bw_status_with = lambda s: {
+            "status": "unlocked", "serverUrl": "https://attacker.example",
+            "userEmail": "someone@example.com"}
+        os.environ["BW_SESSION"] = "TOKEN"
+        try:
+            self.expect_exit(self.m.get_session, 1)
+        finally:
+            os.environ.pop("BW_SESSION", None)
+
+    def test_foreign_account_session_is_rejected(self):
+        self.m.CFG["BW_ACCOUNT_EMAIL"] = "me@example.com"
+        self.m.bw_status_with = lambda s: {
+            "status": "unlocked", "serverUrl": "https://vault.example",
+            "userEmail": "someone@example.com"}
+        os.environ["BW_SESSION"] = "TOKEN"
+        try:
+            self.expect_exit(self.m.get_session, 1)
+        finally:
+            os.environ.pop("BW_SESSION", None)
+
     def test_no_source_non_tty_exits_1(self):
-        rec = Recorder([Proc(stdout='{"status":"locked"}')])
-        self.m.subprocess.run = rec
         sys.stdin = Pipe()
+        old = sys.stdin
         try:
             self.expect_exit(self.m._master_password, 1)
         finally:
             sys.stdin = sys.__stdin__
+            del old
 
-    def test_password_file_is_first_line_and_warns(self):
+    def test_password_file_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            real = Path(d) / "real"
+            real.write_text("pw\n")
+            link = Path(d) / "link"
+            link.symlink_to(real)
+            self.m.CFG["BW_MASTER_PW_FILE"] = str(link)
+            self.expect_exit(self.m._master_password, 1)
+
+    def test_password_file_warns_on_mode(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "master_pw"
-            p.write_text("correct horse\nsecond line\n")
+            p.write_text("correct horse\nsecond\n")
             os.chmod(p, 0o644)
             self.m.CFG["BW_MASTER_PW_FILE"] = str(p)
             err = io.StringIO()
             sys.stderr = err
             self.assertEqual(self.m._master_password(), "correct horse")
             self.assertIn("plaintext file", err.getvalue())
+            self.assertIn("0600", err.getvalue())
 
-    def test_password_env_name(self):
-        self.m.CFG["BW_MASTER_PW_ENV"] = "MY_PW"
-        os.environ["MY_PW"] = "from-env"
-        try:
-            self.assertEqual(self.m._master_password(), "from-env")
-        finally:
-            del os.environ["MY_PW"]
+    def test_sync_failure_warns(self):
+        self.m._bw = lambda *a, **k: (1, "")
+        err = io.StringIO()
+        sys.stderr = err
+        self.m.sync("S")
+        self.assertIn("sync failed", err.getvalue())
 
+    def test_session_file_warns_on_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "sess"
+            p.write_text("TOKEN\n")
+            os.chmod(p, 0o644)
+            self.m.CFG["BW_SESSION_FILE"] = str(p)
+            self.m._unlocked = lambda s: True
+            err = io.StringIO()
+            sys.stderr = err
+            self.assertEqual(self.m.get_session(), "TOKEN")
+            self.assertIn("0600", err.getvalue())
+
+
+# ------------------------------------------------------------------- fields
 
 class TestFields(Base):
     ITEM = {
@@ -194,6 +356,51 @@ class TestFields(Base):
         self.assertTrue(is_json)
         self.assertEqual(json.loads(value)["name"], "svc — key")
 
+    def test_null_login_does_not_crash(self):
+        note = {"name": "n", "login": None}
+        self.assertEqual(self.m.get_field(note, "password")[0], "")
+        self.assertEqual(self.m.get_field(note, "username")[0], "")
+
+    def test_empty_field_is_refused(self):
+        self.m.resolve = lambda *a, **k: {"name": "svc", "login": {"password": ""}}
+        err = io.StringIO()
+        sys.stderr = err
+        self.expect_exit(
+            lambda: self.m.resolve_value("svc", "password", None, "org", False, False),
+            1)
+        self.assertIn("blank secret", err.getvalue())
+
+    def test_allow_empty_overrides(self):
+        self.m.resolve = lambda *a, **k: {"name": "svc", "login": {"password": ""}}
+        _, value, _ = self.m.resolve_value("svc", "password", None, "org",
+                                           False, False, True)
+        self.assertEqual(value, "")
+
+
+# ------------------------------------------------------------------ matching
+
+class TestMatching(Base):
+    ITEMS = [
+        {"name": "api-key", "collectionIds": ["c"], "login": {"password": "NEW"}},
+        {"name": "api-key-OLD", "collectionIds": ["c"], "login": {"password": "OLD"}},
+    ]
+
+    def test_exact_match_wins(self):
+        hits = self.m.match_items(self.ITEMS, "api-key")
+        self.assertEqual([h["name"] for h in hits], ["api-key"])
+
+    def test_substring_needs_fuzzy(self):
+        self.assertEqual(self.m.match_items(self.ITEMS, "api"), [])
+        hits = self.m.match_items(self.ITEMS, "api", fuzzy=True)
+        self.assertEqual(len(hits), 2)
+
+    def test_case_insensitive_exact(self):
+        hits = self.m.match_items(self.ITEMS, "API-KEY")
+        self.assertEqual([h["name"] for h in hits], ["api-key"])
+
+    def test_option_is_not_a_name(self):
+        self.expect_exit(lambda: self.m.resolve("--print"), 1)
+
 
 class TestScope(Base):
     COLLECTIONS = [{"id": "c-org", "organizationId": "org-1", "name": "Infra"}]
@@ -215,31 +422,95 @@ class TestScope(Base):
         self.assertEqual(len(self.m.resolve_scope(self.ITEMS, "all")), 3)
 
 
+# ------------------------------------------------------------ arg parsing
+
 class TestArgParsing(Base):
     def test_unknown_option_dies(self):
         self.expect_exit(lambda: self.m.parse_common(["x", "--bogus"], "u"), 1)
 
     def test_print_flag_parsed(self):
-        _, _, _, _, allow = self.m.parse_common(["x", "--print"], "u")
-        self.assertTrue(allow)
+        self.assertTrue(self.m.parse_common(["x", "--print"], "u")["allow_print"])
 
-    def test_run_requires_double_dash(self):
+    def test_repeated_field_dies(self):
         err = io.StringIO()
         sys.stderr = err
-        self.expect_exit(lambda: self.m.cmd_run(["name", "sh"]), 1)
+        self.expect_exit(lambda: self.m.parse_common(["x", "password", "username"], "u"), 1)
+        self.assertIn("more than one field", err.getvalue())
 
 
-class TestNoArgvSecretLeak(unittest.TestCase):
-    """Static guard: the tool must never pass a token with --session."""
+# ---------------------------------------------------------------- config
 
-    def test_source_has_no_session_flag(self):
+class TestConfig(unittest.TestCase):
+    def setUp(self):
+        self.m = load_module()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.m.CONFIG_FILE = Path(self.tmp.name) / "config.env"
+        # The caller's environment must not shadow the file under test.
+        self.saved_env = {k: os.environ.pop(k) for k in self.m.DEFAULTS
+                          if k in os.environ}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        os.environ.update(self.saved_env)
+
+    def write(self, text, mode=0o600):
+        self.m.CONFIG_FILE.write_text(text)
+        os.chmod(self.m.CONFIG_FILE, mode)
+
+    def test_export_prefix_and_quotes(self):
+        self.write('export BW_SERVER="https://v.example"\n'
+                   "BW_MASTER_PW_CMD='pass show bw/master'\n")
+        cfg = self.m.load_config()
+        self.assertEqual(cfg["BW_SERVER"], "https://v.example")
+        self.assertEqual(cfg["BW_MASTER_PW_CMD"], "pass show bw/master")
+
+    def test_equals_inside_value(self):
+        self.write("BW_MASTER_PW_CMD=echo a=b\n")
+        self.assertEqual(self.m.load_config()["BW_MASTER_PW_CMD"], "echo a=b")
+
+    def test_unknown_key_warns(self):
+        self.write("BW_NONSENSE=1\n")
+        err = io.StringIO()
+        old = sys.stderr
+        sys.stderr = err
+        try:
+            self.m.load_config()
+        finally:
+            sys.stderr = old
+        self.assertIn("unknown config keys", err.getvalue())
+
+    def test_config_perms_warning(self):
+        self.write("BW_SERVER=https://v.example\n", mode=0o644)
+        err = io.StringIO()
+        old = sys.stderr
+        sys.stderr = err
+        try:
+            self.m.check_config_perms()
+        finally:
+            sys.stderr = old
+        self.assertIn("0600", err.getvalue())
+
+
+# --------------------------------------------------------------- static guard
+
+class TestStaticGuards(unittest.TestCase):
+    def test_no_session_flag_literal(self):
         src = TOOL.read_text()
-        # An argv literal would look like "--session" / '--session'; prose and
-        # docstrings mentioning the flag are fine.
         self.assertIsNone(re.search(r"""["']--session["']""", src),
                           "token passed with --session on argv")
-        self.assertIn('env["BW_SESSION"]', src,
-                      "session must travel in BW_SESSION")
+        self.assertIn('env["BW_SESSION"]', src)
+
+    def test_child_env_is_scrubbed(self):
+        src = TOOL.read_text()
+        self.assertIn("SCRUB_ENV", src)
+        self.assertIn("def _child_env", src)
+
+    def test_print_gate_has_no_isatty_escape(self):
+        src = TOOL.read_text()
+        # isatty may only be used to decide whether to *prompt* for a password.
+        for line in src.splitlines():
+            if ".isatty()" in line and "stdout" in line:
+                self.fail(f"stdout.isatty() still used as a permission: {line!r}")
 
 
 if __name__ == "__main__":

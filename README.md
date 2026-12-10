@@ -4,7 +4,7 @@ Single-file, pure-Python (stdlib only) helper for retrieving secrets from a
 self-hosted Bitwarden/Vaultwarden vault. Built for **agents** (AI coding agents,
 kanban workers, cron jobs) and humans alike.
 
-Version **4.0.0** — hardened secret handling. See
+Version **4.1.0** — hardened secret handling. See
 [Upgrading from 3.x](#upgrading-from-3x-breaking) before you deploy.
 
 ## Why this exists
@@ -15,16 +15,23 @@ serves a stale local cache, and fails silently on non-ASCII item names.
 
 - **Secrets that never have to touch stdout** — `run` injects the value into a
   child process (environment or stdin) and prints nothing
-- **A print gate** — `get`/`env`/`org get` refuse to write a secret to a
-  non-TTY stdout (the agent tool-output path) unless `--print` is passed
+- **A print gate** — `get`/`env`/`org get` refuse to write a secret at all
+  unless `--print` is passed. A TTY is *not* a permission: ptys are everywhere
+  (tmux, `script`, `expect`, agent terminals)
 - **No plaintext master password required** — plug in a command, an env var, an
   interactive prompt, or an already-unlocked session
 - **Session token never on argv** — passed to `bw` through `BW_SESSION`, not
-  `--session <token>` (argv is world-readable in `ps` and `/proc`)
+  `--session <token>` (argv shows up in `ps`; environment does not, though any
+  same-uid process can read it)
+- **`run` scrubs its child** — the child does not inherit `BW_SESSION`, the
+  master-password source, or the password itself; only the one secret you asked
+  for (`--pass-env` opts out, deliberately)
 - **Auto-sync before every read** (the CLI serves a local cache)
-- **Lookup by id, never by name** (avoids the em-dash silent-failure bug)
+- **Exact-name matching first** — never `bw get item <name>` (em-dash silent
+  failure); the item list is fetched once and matched locally. A substring
+  match needs `--fuzzy`, so a stale `api-key-OLD` cannot shadow `api-key`
 - **Agent exit codes**: `0` found, `1` not found/error, `2` ambiguous match,
-  `3` refused to print a secret to a non-TTY
+  `3` refused to print a secret without `--print`
 - **No jq, no pexpect** — pure Python 3 stdlib
 - **Org-scoped by default** — `get`/`list`/`env`/`run` search the default org's
   collections; personal-vault items require `--personal` (or `--all`)
@@ -52,18 +59,23 @@ the parent's stdout, tool output, shell history, or process listing. Quote the
 `$VAR` inside a shell the child runs (`sh -c '...'`) so the expansion happens
 after the value is set.
 
+The child environment is **scrubbed** first: `BW_SESSION`, `BW_MASTER_PW_CMD`,
+`BW_MASTER_PW_FILE`, `BW_SESSION_FILE`, the `BW_MASTER_PW_ENV` variable, and
+`BW_SERVER` are removed, so a child cannot inherit vault-wide access or the
+master password. `--pass-env` keeps them — only when the child genuinely needs
+to reach the vault itself.
+
 ### 2. `get` — prints, therefore gated
 
 ```bash
-bw-secrets get "<item>"                       # refuses: non-TTY stdout (exit 3)
-bw-secrets get "<item>" --print               # explicit opt-in, prints to stdout
-bw-secrets get "<item>" --print -- sh         # (no sh; use run)
+bw-secrets get "<item>"          # refuses, always (exit 3) — use run
+bw-secrets get "<item>" --print  # explicit opt-in, prints to stdout
 ```
 
-On a TTY (a human at a terminal) `get` prints normally. When stdout is a pipe —
-an agent's tool output, a log capture, a CI job — it stops with exit `3` and a
-message pointing at `run`. Set `BW_ALLOW_PRINT=0` to lock the non-TTY path off
-entirely.
+Printing is never implicit. `get`, `env` and `org get` stop with exit `3` unless
+`--print` is on the command line, whether or not stdout looks like a terminal —
+a pty is easy to fake and common in agent terminals. `BW_ALLOW_PRINT=0` disables
+`--print` too, for a host that must never print a secret.
 
 ## Credential sources for unlocking
 
@@ -107,7 +119,7 @@ account     : agent@example.com
 status      : unlocked
 pw source   : BW_MASTER_PW_CMD
 org filter  : 7d2eb6fb-…
-allow print : yes (non-TTY needs --print)
+allow print : yes (requires --print)
 
 organizations visible to this account:
   R2 [708643dc-…]
@@ -166,13 +178,14 @@ Highest wins: environment variable > `~/.config/bw/config.env` (0600) > default.
 |---|---|---|
 | `BW_SERVER` | *(required)* | Vaultwarden URL |
 | `BW_ORG_ID` | *(unset)* | Default org for scoped lookups (a filter, not a boundary) |
+| `BW_ACCOUNT_EMAIL` | *(unset)* | Pin the expected account; a session for another account is refused |
 | `BW_BIN` | `bw` | bw CLI path |
 | `BW_MASTER_PW_CMD` | *(unset)* | Command printing the master password on stdout |
 | `BW_MASTER_PW_ENV` | *(unset)* | Name of an env var holding the password |
 | `BW_MASTER_PW_FILE` | *(unset)* | Plaintext password file — deprecated, warns |
 | `BW_SESSION` | *(unset)* | Pre-unlocked session token |
 | `BW_SESSION_FILE` | *(unset)* | File holding a session token — discouraged |
-| `BW_ALLOW_PRINT` | `1` | `0` forbids non-TTY secret printing |
+| `BW_ALLOW_PRINT` | `1` | `0` disables `--print` entirely |
 
 ```bash
 # ~/.config/bw/config.env (chmod 600)
@@ -204,7 +217,7 @@ Clone the repo to a temp dir, run ./install.sh, then remove the clone:
   cd /tmp/bw-secrets-setup && ./install.sh
   cd / && rm -rf /tmp/bw-secrets-setup
 Confirm: ~/.local/bin/bw-secrets exists, is executable, and `bw-secrets --version`
-prints 4.0.0 or later.
+prints 4.1.0 or later.
 
 STEP 2 — Configure
 Create ~/.config/bw/config.env (chmod 600) with:
@@ -230,10 +243,12 @@ Run these three, and check only exit codes and lengths:
 Report the length only. Do not print the value, any prefix of it, or any suffix.
 
 STEP 5 — Verify the print gate and exit codes
-  bw-secrets get <a-known-item> | cat; echo $?            # expect 3 (refused)
+  bw-secrets get <a-known-item>; echo $?                  # expect 3 (refused)
   bw-secrets get "definitely-not-a-real-item-xyz"; echo $? # expect 1
   bw-secrets get "a"; echo $?                             # expect 2 (ambiguous)
   bw-secrets run <a-known-item> -- true; echo $?          # expect 0
+  bw-secrets run <a-known-item> -- sh -c 'test -z "$BW_SESSION"'; echo $?
+                                                          # expect 0 (scrubbed)
 
 STEP 6 — Audit the account
 Run `bw-secrets doctor` and report the orgs/collections it lists plus the
@@ -250,11 +265,16 @@ retrieval OK (length-checked, no values shown), print gate OK, exit codes
 
 ```bash
 # Use a secret without printing it (recommended)
-bw-secrets run <name> [field] [--collection <name>] [--as VAR] [--stdin] -- <cmd...>
+bw-secrets run <name> [field] [--collection <name>] [--as VAR] [--stdin] \
+                [--pass-env] [--fuzzy] [--allow-empty] -- <cmd...>
 
-# Print a secret (gated)
+# Print a secret — --print is required, always
 bw-secrets get <name> [field] [--collection <name>] [--print]
 bw-secrets get <name> json --print
+
+# Names: exact match by default, substring with --fuzzy
+bw-secrets run api-key -- ./deploy.sh
+bw-secrets run api --fuzzy -- ./deploy.sh
 
 # Search scope (default: org only)
 bw-secrets get <name> --personal   # personal vault items only
@@ -304,17 +324,22 @@ bw-secrets --version
 | `0` | Found (and printed, or handed to the child process) |
 | `1` | Not found / error |
 | `2` | Ambiguous match (multiple items) — refine your search |
-| `3` | Refused: would have printed a secret to a non-TTY stdout |
+| `3` | Refused: would have printed a secret without `--print` |
 
 ## Security model
 
 - **Secrets ALWAYS live in Bitwarden.** This tool only reads them at runtime.
-- **No session token on disk, and none on argv.** `BW_SESSION` in the child
-  environment only.
+- **No session token on disk, and none on argv.** The token reaches `bw`
+  through `BW_SESSION` — absent from `ps`, but readable by any same-uid
+  process. That is a real limit, not a boundary.
+- **`run` children get one secret, not the vault.** The session, the password
+  and the password source are stripped from the child environment.
 - **No plaintext master password by default.** Use `BW_MASTER_PW_CMD` or a
   live session. The file path is a deprecated, warned-about fallback.
 - **The print gate exists for agent tool output.** A secret printed to a pipe is
-  a secret in a transcript. Use `run`.
+  a secret in a transcript, and a pty is not evidence of a human. Use `run`.
+- **Empty fields fail.** A missing custom field or a note with no password exits
+  1 instead of handing the child a blank credential (`--allow-empty` overrides).
 - **Org scoping is a filter.** Bitwarden permissions are the boundary; narrow
   the account, don't trust the helper.
 - **Never commit `.env` files or credentials.**
@@ -323,11 +348,21 @@ bw-secrets --version
 
 | 3.x | 4.0 |
 |---|---|
-| `bw-secrets get X` printed to any stdout | Refuses on non-TTY; add `--print` or switch to `run` |
+| `bw-secrets get X` printed to any stdout | Refuses without `--print`; use `run`, or add `--print` deliberately |
 | `bw-secrets env X` printed `KEY=value` | Same gate; add `--print` |
 | `bw-secrets unlock` printed `Session: abcd1234…` | Prints `Vault unlocked.` only |
 | `BW_MASTER_PW_FILE` defaulted to `~/.config/bw/master_pw` | Unset by default; must be explicit, and warns |
 | `bw … --session <token>` | `BW_SESSION` in the environment |
+
+### From 4.0 to 4.1 (also breaking)
+
+| 4.0 | 4.1 |
+|---|---|
+| `get` printed on a TTY without flags | `--print` is always required; a pty no longer prints |
+| `run` child inherited `BW_SESSION` and the master-password source | child environment is scrubbed; `--pass-env` restores it |
+| substring name matching | exact match; `--fuzzy` for substrings |
+| any unlocked `BW_SESSION` accepted | server (and optional `BW_ACCOUNT_EMAIL`) must match |
+| missing field → empty secret, exit 0 | exit 1 unless `--allow-empty` |
 
 Scripts that did `$(bw-secrets get X)` should become
 `bw-secrets run X -- sh -c '… "$BW_SECRET" …'`.
@@ -336,7 +371,7 @@ Scripts that did `$(bw-secrets get X)` should become
 
 ```bash
 git clone <repo-url>
-python3 tests/test_bw_secrets.py     # 23 offline tests, no vault needed
+python3 tests/test_bw_secrets.py     # 50 offline tests, no vault needed
 # edit bw-secrets, test against a live vault, commit, push
 ```
 
