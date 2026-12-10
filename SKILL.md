@@ -39,6 +39,22 @@ Secure runtime access to a self-hosted Bitwarden/Vaultwarden vault for agents.
    fragments are still disclosure. Check the exit code, the byte length, or a
    hash.
 
+## Master credential: encrypted at rest
+
+Never a plaintext master-password file. Point `BW_MASTER_PW_CMD` at a command
+that decrypts a credential — `systemd-creds --user decrypt …`, `pass show …`,
+`secret-tool lookup …`, or the macOS keychain — and prove it works in a bare
+environment (`env -i HOME="$HOME" PATH=… bw-master | wc -c`), because a user
+keyring that exists in your shell may not exist for cron.
+
+On an agent host also set `BW_ALLOW_PRINT=0`: `get`/`env` then fail even with
+`--print`, leaving `run` as the only read path. A human who needs one value can
+override it per call (`BW_ALLOW_PRINT=1 bw-secrets get "<item>" --print`) — an
+agent should not.
+
+Recipe (systemd-creds, helper scripts, verification): README
+§ *Recommended deployment for agents*.
+
 ## Quick reference
 
 ```bash

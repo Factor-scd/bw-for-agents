@@ -98,6 +98,92 @@ shell, so no pipes, no `~` expansion and no `$VAR`. Wrap it yourself if you need
 those (`BW_MASTER_PW_CMD='sh -c "pass show bw/master"'`). Its argv is visible in
 `ps`, so never put the password itself in it.
 
+## Recommended deployment for agents
+
+Three defaults make this tool safe to hand to an autonomous agent. They are what
+we run, and what a reviewer should ask for.
+
+### 1. An encrypted credential at rest — no plaintext master password
+
+`BW_MASTER_PW_FILE` is a deprecated fallback precisely because it is a plaintext
+secret sitting on disk. Point `BW_MASTER_PW_CMD` at a command that decrypts a
+credential instead. On Linux with systemd, the whole setup is:
+
+```bash
+# One time: encrypt the password into a user credential (never echoed, never
+# written to a file in cleartext).
+read -rs BW_PW
+printf '%s' "$BW_PW" | systemd-creds --user encrypt --name=bw-master - \
+  "$HOME/.config/bw/master.cred"
+unset BW_PW
+chmod 600 "$HOME/.config/bw/master.cred"
+```
+
+```bash
+#!/usr/bin/env bash
+# ~/.local/bin/bw-master — print the master password, nothing else
+set -euo pipefail
+systemd-creds --user decrypt --name=bw-master "$HOME/.config/bw/master.cred" - \
+  | tr -d '\n'
+```
+
+```ini
+# ~/.config/bw/config.env (chmod 600)
+BW_SERVER=https://vault.example.com
+BW_ORG_ID=<your-org-id>
+BW_ACCOUNT_EMAIL=agent@example.com
+BW_MASTER_PW_CMD=/usr/local/bin/bw-master
+BW_ALLOW_PRINT=0
+```
+
+**Verify it in a bare environment before trusting it from cron** — a user
+credential needs the user keyring, and an interactive shell can hide that it is
+missing:
+
+```bash
+env -i HOME="$HOME" PATH=/usr/local/bin:/usr/bin:/bin bw-master | wc -c   # > 0
+```
+
+`systemd-creds` is one option, not the only one. `BW_MASTER_PW_CMD` is split
+with `shlex` and executed directly, so any command that prints the password on
+stdout works: `pass show bw/master`, `secret-tool lookup service bitwarden`,
+`security find-generic-password -s bitwarden -w` (macOS).
+
+If other tools on the host also unlock the vault, give them the same treatment
+and delete the plaintext file — and give them one shared wrapper rather than
+re-implementing the decrypt:
+
+```bash
+#!/usr/bin/env bash
+# ~/.local/bin/bw-unlock — raw session token on stdout
+set -euo pipefail
+BW_UNLOCK_PW="$(bw-master)" exec bw unlock --passwordenv BW_UNLOCK_PW --raw
+```
+
+### 2. Printing disabled on the host
+
+`BW_ALLOW_PRINT=0` makes `get`, `env` and `org get` fail even when `--print` is
+passed. It is a guardrail against accident, not a control — the same user can
+edit the config, and an environment variable overrides it — but it removes the
+one flag that turns a fetched secret into transcript text. For a human who
+genuinely needs to see one value:
+
+```bash
+BW_ALLOW_PRINT=1 bw-secrets get "<item>" --print
+```
+
+### 3. `run` is the only read path
+
+Everything an agent does should route the value into a child process:
+
+```bash
+bw-secrets run "<item>" -- sh -c 'curl -sH "Authorization: token $BW_SECRET" https://api.example.com'
+bw-secrets run "<item>" --stdin -- docker login -u ci --password-stdin registry.example.com
+```
+
+`run` scrubs the child environment of every `BW_*` variable first, so a child
+cannot inherit the vault session, the master password, or the API key.
+
 ## Org scope is a filter, not a security boundary
 
 `bw-secrets` searches the org named by `BW_ORG_ID` by default. That is a
