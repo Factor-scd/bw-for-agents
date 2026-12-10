@@ -1,13 +1,12 @@
 ---
 name: bitwarden-secrets
-description: Retrieve secrets from a self-hosted Bitwarden/Vaultwarden vault via the bw-secrets helper. Use when you need API keys, tokens, passwords, database credentials, or any sensitive value. Auto-syncs before reads, agent-friendly exit codes, no session file on disk.
-version: 3.0.0
+description: Retrieve secrets from a self-hosted Bitwarden/Vaultwarden vault with the bw-secrets helper, without printing them. Use when you need API keys, tokens, passwords, or database credentials. Hands the value to a child process; never writes it to stdout or argv.
+version: 4.1.1
 ---
 
 # Bitwarden Secrets Skill
 
-Secure access to a self-hosted Bitwarden/Vaultwarden vault for retrieving
-secrets at runtime.
+Secure runtime access to a self-hosted Bitwarden/Vaultwarden vault for agents.
 
 ## When to use
 
@@ -19,179 +18,209 @@ secrets at runtime.
 
 1. **Secrets ALWAYS live in Bitwarden.** Never `.env`, never config.yaml,
    never plaintext anywhere. Fetch at runtime.
-2. **ALL items go in an org vault**, never the personal vault.
-3. **ALWAYS `bw sync` before reads** — the CLI serves a local cache; external
+2. **Use `bw-secrets run`, not `get`.** If a secret reaches stdout, it reaches
+   your tool output, the transcript, and the model's context. `run` hands the
+   value to a child process and prints nothing. Printing from `get`/`env` needs
+   an explicit `--print` — a TTY is not a permission (ptys are everywhere).
+3. **Never put a secret on a command line.** Not in a `curl` header, not in an
+   `ssh` password flag, not in `docker login`'s password argument. A command
+   line is visible in `ps` output. Expand `$BW_SECRET` *inside* a shell the
+   child runs.
+4. **ALWAYS `bw sync` before reads** — the CLI serves a local cache; external
    updates are invisible until sync. `bw-secrets` does this automatically.
-4. **Look items up by id, never by name** — em-dash names cause silent 0-byte
-   responses from `bw get item`. `bw-secrets` handles this internally.
-5. **Never write the session token to disk.** Re-unlock per invocation.
+5. **Never call `bw get item <name>`** — em-dash names cause silent 0-byte
+   responses. `bw-secrets` fetches the item list once and matches locally, by
+   exact name first (`--fuzzy` for substrings), so it never takes that path.
+6. **No session token on disk or argv.** `bw-secrets` keeps it in-process and
+   passes it to `bw` through `BW_SESSION`. A `run` child does **not** inherit
+   the session, the password, or the password command — only the one secret you
+   asked for. `--pass-env` is the deliberate opt-out.
+7. **Never print part of a secret to prove you fetched it.** Prefix/suffix
+   fragments are still disclosure. Check the exit code, the byte length, or a
+   hash.
 
 ## Quick reference
 
 ```bash
-# Get a secret (password is default) — searches the default org
-bw-secrets get <name>
-bw-secrets get <name> username
-bw-secrets get <name> custom:<field>
-bw-secrets get <name> json
+# Use a secret — the recommended path (nothing is printed)
+bw-secrets run <name> [field] [--collection <name>] [--all|--personal] \
+            [--as VAR] [--stdin] -- <command> [args...]
 
-# Search scope (default: org only)
-bw-secrets get <name> --personal   # personal vault items only
-bw-secrets get <name> --all        # everything (org + personal)
+# Print a secret — --print is required, always
+bw-secrets get <name> [field] [--collection <name>] [--print]
+bw-secrets get <name> json --print
 
-# Scoped to a collection (case-insensitive)
-bw-secrets get <name> --collection Infrastructure
-bw-secrets org get Infrastructure <name> [field]
+# Search scope (default: the org named by BW_ORG_ID)
+bw-secrets run <name> --personal -- <cmd>   # personal vault items only
+bw-secrets run <name> --all -- <cmd>        # everything (org + personal)
 
-# List / search
+# Collection-scoped (case-insensitive)
+bw-secrets run <name> --collection Infrastructure -- <cmd>
+bw-secrets org get Infrastructure <name> [field] [--print]
+
+# Metadata only (names, types, ids — no secret values)
 bw-secrets list [search]
-bw-secrets list [search] --personal
 bw-secrets org items Infrastructure [search]
 
-# Discovery
+# Discovery and audit
 bw-secrets org list
 bw-secrets org collections
-
-# Environment-style output (for sourcing)
-bw-secrets env <name> [field]
+bw-secrets doctor
 
 # Maintenance
-bw-secrets sync
-bw-secrets status
-bw-secrets unlock
+bw-secrets sync | status | unlock | --version
 ```
 
 ## Exit codes (agent contract)
 
 | Code | Meaning |
 |---|---|
-| `0` | Found, value on stdout |
+| `0` | Found — printed, or handed to the child process |
 | `1` | Not found / error |
 | `2` | Ambiguous match — refine the search |
+| `3` | Refused: would have printed a secret without `--print` |
 
-## Org-first behavior
+Exit `3` is not a failure to fix by adding `--print`. Rework the call as `run`.
 
-`bw-secrets` is **org-first** — `get`/`list`/`env` search the default org's
-collections by default. Personal-vault items (no collection) require
-`--personal` or `--all`:
+## Org scope is a filter, not a security boundary
+
+`get`/`list`/`env`/`run` search the org named by `BW_ORG_ID` by default.
+Personal-vault items (no collection) require `--personal` or `--all`:
 
 ```bash
-bw-secrets get "some-personal-item" --personal username
+bw-secrets run "some-personal-item" --personal username -- ./script.sh
 ```
 
-Org membership is determined by collectionIds intersecting the org's
-collection IDs — NOT by item.organizationId, which is null on items created
+Org membership is determined by `collectionIds` intersecting the org's
+collection IDs — NOT by `item.organizationId`, which is null on items created
 via `bw create item`.
 
-## The Python pattern (primary agent interface)
+If `BW_ORG_ID` is unset, "org" scope covers every collection the account can
+see and says so on stderr — set it.
 
-For agents, the canonical way to use a secret is a `get_secret()` helper —
-it never puts the secret in a shell command line, log, or process listing:
+**The helper filter grants nothing and denies nothing.** The account can read
+whatever Bitwarden has granted it, in every org and in its own personal vault.
+The actual boundary is the account's collection permissions: one dedicated user
+per agent, read-only role, only the collections it needs. Run
+`bw-secrets doctor` to see whether the account is wider than that.
+
+## Canonical patterns
+
+### API call with a token (secret never in argv)
+
+```bash
+bw-secrets run "my-token" -- sh -c '
+  curl -sS -H "Authorization: token $BW_SECRET" https://api.example.com/v1/user
+'
+```
+
+The `$BW_SECRET` expansion happens inside the child shell, after `run` has set
+the variable, so the parent's argv contains only the literal `$BW_SECRET`.
+
+### Password on stdin (docker, psql, git)
+
+```bash
+bw-secrets run "docker-hub" -- sh -c '
+  printf %s "$BW_SECRET" | docker login -u "$DOCKER_USER" --password-stdin registry.example.com
+'
+```
+
+Or let the tool pipe it for you:
+
+```bash
+bw-secrets run "docker-hub" --stdin -- \
+  docker login -u "$DOCKER_USER" --password-stdin registry.example.com
+```
+
+### Several fields of one item
+
+Run the tool once per field — each invocation injects one value into its own
+child. Never write a secret to a file to move it between commands, not even
+`/tmp`:
+
+```bash
+USER=$(bw-secrets run "my-server" username -- sh -c 'printf %s "$BW_SECRET"')
+bw-secrets run "my-server" -- sh -c \
+  'SSHPASS="$BW_SECRET" exec sshpass -e ssh '"$USER"'@host.example.com'
+```
+
+The username is metadata, so holding it in a variable is fine; the password
+never leaves the child's environment.
+
+### From Python
+
+Call the tool; do not re-implement `bw` handling. The secret arrives in the
+child's environment, so it never appears in `subprocess` argv or your logs:
 
 ```python
-import json, subprocess, os
+import os, subprocess
 
-def get_secret(substring, collection_id=None, field='password'):
-    """Fetch a secret from Bitwarden by item-name substring."""
-    env = {**os.environ, 'PATH': '/usr/bin:/bin'}
-    session = subprocess.run(
-        ['bw', 'unlock', '--passwordfile', '<master-pw-file>', '--raw'],
-        capture_output=True, text=True, env=env, check=True,
-    ).stdout.strip()
-    items = json.loads(subprocess.run(
-        ['bw', 'list', 'items', '--session', session],
-        capture_output=True, text=True, env=env, check=True,
-    ).stdout)
-    matches = [i for i in items if substring.lower() in i.get('name','').lower()]
-    if collection_id is not None:
-        scoped = [i for i in matches if collection_id in i.get('collectionIds', [])]
-        if scoped:
-            matches = scoped
-    for it in matches:
-        item = json.loads(subprocess.run(
-            ['bw', 'get', 'item', it['id'], '--session', session],
-            capture_output=True, text=True, env=env, check=True,
-        ).stdout)
-        if field == 'password':
-            return item['login']['password']
-        if field in [f['name'] for f in item.get('fields', [])]:
-            return {f['name']: f['value'] for f in item['fields']}[field]
-        return item
-    raise KeyError(f"No item matching {substring!r}")
+token = subprocess.run(
+    ["bw-secrets", "run", "my-token", "--", "sh", "-c", 'printf %s "$BW_SECRET"'],
+    capture_output=True, text=True, check=True, env={**os.environ},
+).stdout          # in-memory only: never print, never log, never write to disk
 ```
 
-## Common patterns
+If you must keep the value in a variable, keep it in memory for the shortest
+possible life and pass it to the consumer on stdin or through its environment.
 
-### Get a token for an API call
+### A long-running service
+
+Do not generate an `.env` file — that is a secret on disk, which is the thing
+this tool exists to avoid. Render the value at process start instead:
 
 ```bash
-# Inline — secret never stored in a variable
-curl -H "Authorization: token $(bw-secrets get 'my-token')" \
-     https://api.example.com/v1/user
+exec bw-secrets run "app-db" -- sh -c 'DATABASE_URL="$BW_SECRET" exec ./app'
 ```
 
-### Get a credential from a collection
-
-```bash
-bw-secrets org get Infrastructure "my-server" username
-bw-secrets org get Infrastructure "my-server" password
-bw-secrets org get Applications "my-app" custom:URL
-```
-
-### Generate an env file (only when absolutely necessary)
-
-```bash
-bw-secrets sync
-cat > .env << EOF
-DATABASE_URL=$(bw-secrets get my-db url)
-API_KEY=$(bw-secrets get my-api password)
-EOF
-chmod 600 .env
-```
-
-### In a deployment script
-
-```bash
-#!/bin/bash
-set -euo pipefail
-# ✅ CORRECT — inline usage, secret never stored
-ssh $(bw-secrets get production-server username)@server.com \
-    "docker login -u $(bw-secrets get docker-hub username) -p $(bw-secrets get docker-hub password) registry.com"
-```
+If a service genuinely cannot start without a file, write it `0600` to a tmpfs
+path, hand the path to the process, and delete it on exit.
 
 ## Security guidelines
 
 ### DO
 
-- Sync before every read (auto-synced in `bw-secrets`)
-- Use secrets inline in commands — never persist to disk, never echo
-- Use the helper script for all vault operations
-- Use appropriate collections for different secret types
-- Use `set +x` before commands that handle secrets
+- Use `bw-secrets run` and let the child process read `$BW_SECRET`
+- Quote `$BW_SECRET` inside `sh -c '…'` so expansion happens in the child
+- Use `--stdin` for tools that accept `--password-stdin`
+- Sync before every read (automatic in `bw-secrets`)
+- Use `bw-secrets doctor` to confirm the account is scoped to the collections it
+  needs
+- Use `set +x` before any command that handles a secret
 
 ### DON'T
 
-- Never write the session token to disk
-- Never log secret values in plain text
-- Never commit `.env` files or credentials
-- Never share secrets in chat or documentation
-- Never store secrets in git repositories
-- Never hardcode credentials in scripts
+- Don't print a secret, or any fragment of one, "to verify" it — check the exit
+  code or a length
+- Don't pass a secret as a command-line argument (a header, a password flag, a
+  `--token=…` value)
+- Don't write secrets to `.env`, config files, notes, or the repo
+- Don't write a session token to disk
+- Don't put a secret in a commit, an issue, or a chat message
+- Don't widen `--all` / `--personal` without a reason — it crosses org scope
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `ERROR: no items found matching 'X'` | Item doesn't exist, or is in a different collection | `bw-secrets list X --all` to search everything |
-| `ERROR: ambiguous match for 'X'` | Multiple items match | Add `--collection <name>` or refine the name |
-| `ERROR: collection 'X' not found` | Wrong collection name | `bw-secrets org collections` to list real names |
-| `ERROR: master password file not found` | Wrong path | Set `BW_MASTER_PW_FILE` |
+| `ERROR: no items found matching 'X'` | Item doesn't exist, or is in another scope | `bw-secrets list X --all` to search everything |
+| `ERROR: ambiguous match for 'X'` (exit 2) | Multiple items match | Add `--collection <name>` or refine the name |
+| `ERROR: collection 'X' not found` | Wrong collection name | `bw-secrets org collections` |
+| `ERROR: refusing to print a secret without --print` (exit 3) | `get`/`env` were called without `--print` | Use `run <name> -- <cmd>`; `--print` only when a human must see the value |
+| `ERROR: no item named exactly 'X'. Similar: …` | substring match without `--fuzzy` | Use the exact item name, or add `--fuzzy` |
+| `ERROR: field 'X' … is empty` | The field is absent on that item | Fix the field name; `--allow-empty` only if a blank value is genuinely wanted |
+| `ERROR: the live session belongs to <url>` | `BW_SESSION` is for another vault | Unlock against `BW_SERVER`, or correct `BW_SERVER` |
+| `ERROR: --as LD_PRELOAD is not allowed` | The name would feed the secret to a loader or shell | Use a plain variable name such as `MY_TOKEN` |
+| `WARNING: bw sync failed` | Network/credentials problem; cached data used | Values may be stale — fix connectivity and rerun |
+| `ERROR: no master password source and no unlocked session` | Nothing to unlock with | Set `BW_MASTER_PW_CMD` (recommended), export `BW_SESSION`, or run with a TTY |
+| `WARNING: reading the master password from a plaintext file` | `BW_MASTER_PW_FILE` in use | Move the secret behind `BW_MASTER_PW_CMD` and delete the file |
 | `bw: command not found` | Not on PATH | Install the Bitwarden CLI and add it to PATH |
 | `ERROR: BW_SERVER is not set` | Missing config | Set `BW_SERVER` in `~/.config/bw/config.env` |
-| Stale values after external update | CLI local cache | `bw-secrets sync` (auto-done on every get/list) |
+| Stale values after an external update | CLI local cache | `bw-secrets sync` (automatic on every read) |
 
 ## Development
 
-Repo: `bitwarden-secrets` (self-hosted git).
+Repo: `agent/secrets/bw-for-agents` (self-hosted GitLab).
 Single-file tool: `bw-secrets` (pure Python 3, stdlib only).
+Tests: `python3 tests/test_bw_secrets.py` (67 offline tests, mocked `bw`).
 Install: `./install.sh` → `~/.local/bin/bw-secrets`.
