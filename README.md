@@ -1,8 +1,11 @@
-# bw-secrets — Agent-friendly Bitwarden/Vaultwarden secrets helper
+# bw-secrets — agent-friendly Bitwarden/Vaultwarden secrets helper
 
 Single-file, pure-Python (stdlib only) helper for retrieving secrets from a
-self-hosted Bitwarden/Vaultwarden vault. Designed for **agents** (AI coding
-agents, kanban workers, cron jobs) and humans alike.
+self-hosted Bitwarden/Vaultwarden vault. Built for **agents** (AI coding agents,
+kanban workers, cron jobs) and humans alike.
+
+Version **4.0.0** — hardened secret handling. See
+[Upgrading from 3.x](#upgrading-from-3x-breaking) before you deploy.
 
 ## Why this exists
 
@@ -10,80 +13,142 @@ The `bw` CLI is powerful but not agent-friendly: it needs a session token,
 serves a stale local cache, and fails silently on non-ASCII item names.
 `bw-secrets` wraps it with:
 
+- **Secrets that never have to touch stdout** — `run` injects the value into a
+  child process (environment or stdin) and prints nothing
+- **A print gate** — `get`/`env`/`org get` refuse to write a secret to a
+  non-TTY stdout (the agent tool-output path) unless `--print` is passed
+- **No plaintext master password required** — plug in a command, an env var, an
+  interactive prompt, or an already-unlocked session
+- **Session token never on argv** — passed to `bw` through `BW_SESSION`, not
+  `--session <token>` (argv is world-readable in `ps` and `/proc`)
 - **Auto-sync before every read** (the CLI serves a local cache)
 - **Lookup by id, never by name** (avoids the em-dash silent-failure bug)
-- **Agent exit codes**: `0` found, `1` not found, `2` ambiguous match
-- **No session file on disk** — re-unlocks per invocation, token stays in-process
+- **Agent exit codes**: `0` found, `1` not found/error, `2` ambiguous match,
+  `3` refused to print a secret to a non-TTY
 - **No jq, no pexpect** — pure Python 3 stdlib
-- **Org-first by default** — `get`/`list`/`env` search the default org's
+- **Org-scoped by default** — `get`/`list`/`env`/`run` search the default org's
   collections; personal-vault items require `--personal` (or `--all`)
 - **Org-aware, case-insensitive collection lookup**
+- **`doctor`** — audits which orgs, collections and items the account can
+  actually read
 
-## Organizations by default
+## Two ways to use a secret
 
-`bw-secrets` is **org-first**: secrets for agents belong in an organization,
-not in a personal vault. This gives you shared access control, collections,
-and auditability — a personal vault is a single-user silo with none of that.
-
-By default, `get`, `list`, and `env` search only the default org
-(`BW_ORG_ID`). Personal-vault items are excluded unless you ask for them:
+### 1. `run` — the default for agents: the secret is never printed
 
 ```bash
-bw-secrets get <name>              # searches the default org only
-bw-secrets get <name> --personal   # searches personal vault items only
-bw-secrets get <name> --all        # searches everything
+# Value available to the child as $BW_SECRET (also $MY_TOKEN here)
+bw-secrets run "<item>" --as MY_TOKEN -- sh -c 'curl -s -H "Authorization: token $MY_TOKEN" https://api.example.com/v1/user'
+
+# Value piped to the child's stdin
+bw-secrets run "<item>" --stdin -- docker login -u "$USER" --password-stdin registry.example.com
+
+# Any field, any collection
+bw-secrets run "<item>" custom:API_KEY --collection Applications -- ./deploy.sh
 ```
 
-### Setting up an org for your agent (walkthrough)
+`run` `exec`s the command with the secret in its environment, so nothing enters
+the parent's stdout, tool output, shell history, or process listing. Quote the
+`$VAR` inside a shell the child runs (`sh -c '...'`) so the expansion happens
+after the value is set.
 
-If you don't have an org yet, here's the recommended setup. The pattern:
-**one dedicated user account per agent**, added to the org with access to
-only the collections it needs.
+### 2. `get` — prints, therefore gated
+
+```bash
+bw-secrets get "<item>"                       # refuses: non-TTY stdout (exit 3)
+bw-secrets get "<item>" --print               # explicit opt-in, prints to stdout
+bw-secrets get "<item>" --print -- sh         # (no sh; use run)
+```
+
+On a TTY (a human at a terminal) `get` prints normally. When stdout is a pipe —
+an agent's tool output, a log capture, a CI job — it stops with exit `3` and a
+message pointing at `run`. Set `BW_ALLOW_PRINT=0` to lock the non-TTY path off
+entirely.
+
+## Credential sources for unlocking
+
+No plaintext master password is required or created. `bw-secrets` resolves in
+this order:
+
+| Order | Source | Notes |
+|---|---|---|
+| 1 | `BW_SESSION` (already exported) | Verified against `bw status`; no unlock at all |
+| 2 | `BW_SESSION_FILE` | Discouraged — a token on disk; 0600 and short-lived |
+| 3 | `BW_MASTER_PW_CMD` | **Recommended**: a command that prints the password on stdout, e.g. `pass show bw/master`, `systemd-creds decrypt /etc/credstore/bw.cred -`, `secret-tool lookup service bw` |
+| 4 | `BW_MASTER_PW_ENV` | Name of an env var holding the password |
+| 5 | `BW_MASTER_PW_FILE` | **Deprecated.** Explicitly configured only; warns loudly that it is plaintext |
+| 6 | interactive prompt | When stdin is a TTY |
+
+`bw-secrets` never writes a session token to disk and never prints one.
+
+## Org scope is a filter, not a security boundary
+
+`bw-secrets` searches the org named by `BW_ORG_ID` by default. That is a
+**convenience filter implemented in the helper** — it is not enforced by
+Bitwarden and it is not a permission. The account can still read every item
+Bitwarden has granted it, including items in other orgs and in its own personal
+vault. `--all` is right there on the command line.
+
+**The boundary is the account's own permissions.** For an agent account:
+
+1. Give each agent its **own** Bitwarden user — never a human's account.
+2. Add it to the organization with a read-only role.
+3. Grant it **only the collections it needs**.
+4. Grant nothing else. Don't hand it org admin, and don't let it own a personal
+   vault of anything that matters.
+
+`bw-secrets doctor` reports what is actually readable, so you can see when the
+account is wider than intended:
+
+```bash
+$ bw-secrets doctor
+server      : https://vault.example.com
+account     : agent@example.com
+status      : unlocked
+pw source   : BW_MASTER_PW_CMD
+org filter  : 7d2eb6fb-…
+allow print : yes (non-TTY needs --print)
+
+organizations visible to this account:
+  R2 [708643dc-…]
+  Hermes [7d2eb6fb-…]
+
+collections in Hermes:
+  Infrastructure [6248a9c4-…]
+
+items visible : 199
+outside 7d2eb6fb-… : 49
+personal (no collection) : 37
+
+WARNING: this account can read items outside BW_ORG_ID. …
+```
+
+### Setting up an org for your agent
 
 1. **Create the agent's Bitwarden account** (a dedicated user, e.g.
    `agent-name@yourdomain.com` — never share your personal account with an
-   agent):
-   [Create a Bitwarden account](https://bitwarden.com/help/create-bitwarden-account/)
-
-2. **Create an organization** (free for personal use; this is where shared
-   secrets live):
-   [Getting started with organizations](https://bitwarden.com/help/getting-started-organizations/) ·
-   [About organizations](https://bitwarden.com/help/about-organizations/)
-
-3. **Invite the agent's user account to the org** and assign it a role
-   (User is enough for read access; Owner/Admin only if the agent must manage
-   the org):
-   [Manage users in your organization](https://bitwarden.com/help/managing-users/)
-
-4. **Create collections** for the agent's secret types (e.g.
-   `infrastructure`, `applications`, `credentials`, `devops`):
+   agent): [Create a Bitwarden account](https://bitwarden.com/help/create-bitwarden-account/)
+2. **Create an organization**: [Getting started with organizations](https://bitwarden.com/help/getting-started-organizations/)
+3. **Invite the agent user** and give it the **User** role:
+   [Manage users](https://bitwarden.com/help/managing-users/)
+4. **Create collections** for the secret types it needs:
    [Create collections](https://bitwarden.com/help/create-collections/)
-
-5. **Assign the agent user to the collections** it needs and set
-   permissions (Read-only is the safe default for an agent):
-   [Assign users to collections](https://bitwarden.com/help/assign-users-to-collections/) ·
-   [Collection permissions](https://bitwarden.com/help/collection-permissions/)
-
-6. **Point `bw-secrets` at the org**: set `BW_ORG_ID` to the new org's id in
-   `~/.config/bw/config.env` (or export it), then verify with
-   `bw-secrets org collections`.
+5. **Assign only those collections, read-only**:
+   [Assign users to collections](https://bitwarden.com/help/assign-users-to-collections/)
+6. **Point the tool at the org**: set `BW_ORG_ID`, then verify with
+   `bw-secrets org collections` and `bw-secrets doctor`.
 
 ### Self-hosted option: Vaultwarden
 
-Don't want to pay for Bitwarden or send secrets to their cloud? **Vaultwarden**
-is a free, open-source, self-hosted Bitwarden-compatible server — drop-in
-compatible with the `bw` CLI and this tool. Just set `BW_SERVER` to your
-instance URL.
-
-- [Vaultwarden on GitHub](https://github.com/dani-garcia/vaultwarden)
-- [Self-host Bitwarden (official docs)](https://bitwarden.com/help/self-host-bitwarden/) ·
-  [Self-host an organization](https://bitwarden.com/help/self-host-an-organization/)
+[Vaultwarden](https://github.com/dani-garcia/vaultwarden) is a free, open-source,
+Bitwarden-compatible server — drop-in compatible with the `bw` CLI and this tool.
+Set `BW_SERVER` to your instance URL.
 
 ## Requirements
 
-- `bw` CLI (Bitwarden CLI) — on PATH
-- Master password file (default `~/.config/bw/master_pw`, chmod 600)
+- `bw` CLI (Bitwarden CLI) on PATH
 - Python 3.8+
+- One credential source from the table above — no plaintext file required
 
 ## Install
 
@@ -95,108 +160,128 @@ Or manually: copy `bw-secrets` to `~/.local/bin/`, `chmod 700`.
 
 ## Configuration
 
-All values are overridable via environment variables or
-`~/.config/bw/config.env` (highest wins: env var > config file > default).
+Highest wins: environment variable > `~/.config/bw/config.env` (0600) > default.
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `BW_SERVER` | *(required)* | Vaultwarden URL |
-| `BW_ORG_ID` | *(required for org-first)* | Default org id |
-| `BW_MASTER_PW_FILE` | `~/.config/bw/master_pw` | Master password file |
+| `BW_ORG_ID` | *(unset)* | Default org for scoped lookups (a filter, not a boundary) |
 | `BW_BIN` | `bw` | bw CLI path |
+| `BW_MASTER_PW_CMD` | *(unset)* | Command printing the master password on stdout |
+| `BW_MASTER_PW_ENV` | *(unset)* | Name of an env var holding the password |
+| `BW_MASTER_PW_FILE` | *(unset)* | Plaintext password file — deprecated, warns |
+| `BW_SESSION` | *(unset)* | Pre-unlocked session token |
+| `BW_SESSION_FILE` | *(unset)* | File holding a session token — discouraged |
+| `BW_ALLOW_PRINT` | `1` | `0` forbids non-TTY secret printing |
 
 ```bash
 # ~/.config/bw/config.env (chmod 600)
 BW_SERVER=https://vault.example.com
 BW_ORG_ID=<your-org-id>
-BW_MASTER_PW_FILE=/path/to/master_pw
+BW_MASTER_PW_CMD=pass show bw/master
 ```
 
 ## Agent onboarding (copy-paste prompt)
 
-Paste the block below to any agent to configure this tool interactively. The
-agent should run each step, confirm the result, and only proceed on success.
+Paste the block below to any agent to configure this tool. The agent runs each
+step, confirms the result, and only proceeds on success.
 
 ````text
-You are configuring the `bw-secrets` tool — an agent-friendly wrapper around
-the Bitwarden CLI for retrieving secrets from a self-hosted vault. Work
-through these steps in order, running every command and reporting the result
-of each before moving on.
+You are configuring `bw-secrets`, an agent-friendly wrapper around the Bitwarden
+CLI. Work through the steps in order, running every command and reporting the
+outcome of each before moving on.
+
+SECURITY RULES FOR THIS ENTIRE TASK
+- Never print a secret value, and never print any part of one (no prefixes, no
+  suffixes, no "first 6 / last 4"). Verify by exit code, by byte length, or by a
+  hash — never by displaying characters.
+- Never echo the master password. Do not ask the user to type it into the chat.
+- Keep every credential out of argv: no secret in a command line.
 
 STEP 1 — Install
 Clone the repo to a temp dir, run ./install.sh, then remove the clone:
   git clone <repo-url> /tmp/bw-secrets-setup
   cd /tmp/bw-secrets-setup && ./install.sh
   cd / && rm -rf /tmp/bw-secrets-setup
-Confirm: `~/.local/bin/bw-secrets` exists and is executable (chmod 700).
+Confirm: ~/.local/bin/bw-secrets exists, is executable, and `bw-secrets --version`
+prints 4.0.0 or later.
 
 STEP 2 — Configure
 Create ~/.config/bw/config.env (chmod 600) with:
   BW_SERVER=<vault-url>
   BW_ORG_ID=<org-id>
-  BW_MASTER_PW_FILE=<path-to-master-password-file>
-Ask the user for these values if they are not already set. Do NOT ask for or
-store the master password itself — it must never be typed or stored anywhere
-except the master password file.
+  BW_MASTER_PW_CMD=<command that prints the master password on stdout>
+Ask the user for these values if they are not already set. Do NOT ask for the
+master password itself and do not create a plaintext password file; the value of
+BW_MASTER_PW_CMD should be a command they already trust (pass, systemd-creds,
+secret-tool, an OS keychain read).
 
 STEP 3 — Verify the environment
-Run `bw-secrets status`. You should see JSON with "status":"locked" and the
-serverUrl you configured. If `bw` is not found, install the Bitwarden CLI and
-ensure it is on PATH.
+Run `bw-secrets status`. Expect JSON with the serverUrl you configured. If `bw`
+is not found, install the Bitwarden CLI and put it on PATH.
 
-STEP 4 — Test retrieval (live vault)
-Run these and confirm each returns a value (do not print full secret values —
-show only the first 6 and last 4 characters):
-  bw-secrets org list
-  bw-secrets org collections
-  bw-secrets list --all
-  bw-secrets get <some-known-item> --all username
-If any command errors with "could not parse", re-run it — the tool retries
-internally, but a stale session can still fail once; a second run succeeds.
+STEP 4 — Verify retrieval without revealing anything
+Run these three, and check only exit codes and lengths:
+  bw-secrets org list                                    # expect exit 0
+  bw-secrets list --all | head -5                         # expect names + ids
+  bw-secrets run <a-known-item> -- sh -c 'printf %s "$BW_SECRET" | wc -c'
+                                                          # expect exit 0 and a
+                                                          # non-zero length
+Report the length only. Do not print the value, any prefix of it, or any suffix.
 
-STEP 5 — Verify exit codes (agent contract)
-  bw-secrets get "definitely-not-a-real-item-xyz"; echo $?   # expect: 1
-  bw-secrets get "a"; echo $?                                # expect: 2 (ambiguous)
-  bw-secrets get <some-known-item> --all >/dev/null; echo $? # expect: 0
+STEP 5 — Verify the print gate and exit codes
+  bw-secrets get <a-known-item> | cat; echo $?            # expect 3 (refused)
+  bw-secrets get "definitely-not-a-real-item-xyz"; echo $? # expect 1
+  bw-secrets get "a"; echo $?                             # expect 2 (ambiguous)
+  bw-secrets run <a-known-item> -- true; echo $?          # expect 0
 
-When all five steps pass, report: "bw-secrets configured and verified —
-install OK, retrieval OK, exit codes 0/1/2 OK." If any step fails, stop and
-report the exact error rather than guessing.
+STEP 6 — Audit the account
+Run `bw-secrets doctor` and report the orgs/collections it lists plus the
+"outside <org>" and "personal" counts. If either count is non-zero, say so
+plainly: the org filter is a convenience, not a security boundary, and the
+account's collection permissions need narrowing.
+
+When every step passes, report: "bw-secrets configured and verified — install OK,
+retrieval OK (length-checked, no values shown), print gate OK, exit codes
+0/1/2/3 OK." If a step fails, stop and report the exact error.
 ````
 
 ## Usage
 
 ```bash
-# Get a secret (password is default field) — searches the default org
-bw-secrets get <name>
-bw-secrets get <name> username
-bw-secrets get <name> custom:<field>
-bw-secrets get <name> json
+# Use a secret without printing it (recommended)
+bw-secrets run <name> [field] [--collection <name>] [--as VAR] [--stdin] -- <cmd...>
+
+# Print a secret (gated)
+bw-secrets get <name> [field] [--collection <name>] [--print]
+bw-secrets get <name> json --print
 
 # Search scope (default: org only)
 bw-secrets get <name> --personal   # personal vault items only
 bw-secrets get <name> --all        # everything (org + personal)
 
 # Scoped to a collection (case-insensitive)
-bw-secrets get <name> --collection Infrastructure
-bw-secrets org get Infrastructure <name> [field]
+bw-secrets run <name> --collection Infrastructure -- ./script.sh
+bw-secrets org get Infrastructure <name> [field] [--print]
 
-# List / search
+# List / search (metadata only — names, types, ids)
 bw-secrets list [search]
 bw-secrets list [search] --personal
 bw-secrets org items Infrastructure [search]
 
-# Org / collection discovery
+# Discovery and audit
 bw-secrets org list
 bw-secrets org collections
+bw-secrets doctor
 
-# Environment-style output (for sourcing)
-bw-secrets env <name> [field]
+# Environment-style output (for sourcing; gated like get)
+bw-secrets env <name> [field] --print
 
 # Maintenance
 bw-secrets sync
 bw-secrets status
 bw-secrets unlock
+bw-secrets --version
 ```
 
 ### Fields
@@ -216,23 +301,47 @@ bw-secrets unlock
 
 | Code | Meaning |
 |---|---|
-| `0` | Found, value printed to stdout |
+| `0` | Found (and printed, or handed to the child process) |
 | `1` | Not found / error |
 | `2` | Ambiguous match (multiple items) — refine your search |
+| `3` | Refused: would have printed a secret to a non-TTY stdout |
 
-## Security rules
+## Security model
 
 - **Secrets ALWAYS live in Bitwarden.** This tool only reads them at runtime.
-- **Never write the session token to disk.** Re-unlock per invocation.
-- **Never echo secrets to logs.** Use `set +x` around secret handling.
+- **No session token on disk, and none on argv.** `BW_SESSION` in the child
+  environment only.
+- **No plaintext master password by default.** Use `BW_MASTER_PW_CMD` or a
+  live session. The file path is a deprecated, warned-about fallback.
+- **The print gate exists for agent tool output.** A secret printed to a pipe is
+  a secret in a transcript. Use `run`.
+- **Org scoping is a filter.** Bitwarden permissions are the boundary; narrow
+  the account, don't trust the helper.
 - **Never commit `.env` files or credentials.**
-- The master password file is the ONLY secret on disk (chmod 600).
+
+## Upgrading from 3.x (breaking)
+
+| 3.x | 4.0 |
+|---|---|
+| `bw-secrets get X` printed to any stdout | Refuses on non-TTY; add `--print` or switch to `run` |
+| `bw-secrets env X` printed `KEY=value` | Same gate; add `--print` |
+| `bw-secrets unlock` printed `Session: abcd1234…` | Prints `Vault unlocked.` only |
+| `BW_MASTER_PW_FILE` defaulted to `~/.config/bw/master_pw` | Unset by default; must be explicit, and warns |
+| `bw … --session <token>` | `BW_SESSION` in the environment |
+
+Scripts that did `$(bw-secrets get X)` should become
+`bw-secrets run X -- sh -c '… "$BW_SECRET" …'`.
 
 ## Development
 
 ```bash
 git clone <repo-url>
-# edit bw-secrets, test against the live vault, commit, push
+python3 tests/test_bw_secrets.py     # 23 offline tests, no vault needed
+# edit bw-secrets, test against a live vault, commit, push
 ```
 
 See `SKILL.md` for the agent-facing usage documentation.
+
+## License
+
+MIT
