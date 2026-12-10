@@ -123,18 +123,18 @@ server      : https://vault.example.com
 account     : agent@example.com
 status      : unlocked
 pw source   : BW_MASTER_PW_CMD
-org filter  : 7d2eb6fb-…
+org filter  : <your-org-id>
 allow print : yes (requires --print)
 
 organizations visible to this account:
-  R2 [708643dc-…]
-  Hermes [7d2eb6fb-…]
+  Example Org [11111111-…]
+  Acme        [22222222-…]
 
-collections in Hermes:
-  Infrastructure [6248a9c4-…]
+collections in Example Org:
+  Infrastructure [33333333-…]
 
 items visible : 199
-outside 7d2eb6fb-… : 49
+outside <your-org-id> : 49
 personal (no collection) : 37
 
 WARNING: this account can read items outside BW_ORG_ID. …
