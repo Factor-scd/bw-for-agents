@@ -513,5 +513,190 @@ class TestStaticGuards(unittest.TestCase):
                 self.fail(f"stdout.isatty() still used as a permission: {line!r}")
 
 
+
+
+# ------------------------------------------------------- scope on the read path
+
+class TestScopeEndToEnd(Base):
+    """Regression: scope must be applied by resolve(), not only by `list`."""
+
+    ITEMS = [
+        {"name": "api-key", "collectionIds": ["c1"], "type": 1,
+         "login": {"password": "ORG"}},
+        {"name": "personal-item", "collectionIds": [], "type": 1,
+         "login": {"password": "PERS"}},
+        {"name": "other-org-item", "collectionIds": ["c2"], "type": 1,
+         "login": {"password": "OTHER"}},
+    ]
+    COLLS = [{"id": "c1", "organizationId": "org-1", "name": "Infra"},
+             {"id": "c2", "organizationId": "org-2", "name": "Elsewhere"}]
+
+    def setUp(self):
+        super().setUp()
+        self.m.CFG["BW_ORG_ID"] = "org-1"
+        self.m.check_config_perms = lambda: None
+        self.m.get_session = lambda: "S"
+        self.m.sync = lambda s: None
+        self.m.list_items = lambda s: self.ITEMS
+        self.m.list_collections = lambda s: self.COLLS
+        sys.stdout = Pipe()
+        sys.stderr = io.StringIO()
+
+    def test_default_scope_hides_personal_item(self):
+        self.expect_exit(lambda: self.m.resolve("personal-item"), 1)
+
+    def test_personal_scope_refuses_org_item(self):
+        self.expect_exit(lambda: self.m.resolve("api-key", scope="personal"), 1)
+
+    def test_default_scope_hides_other_org_item(self):
+        self.expect_exit(lambda: self.m.resolve("other-org-item"), 1)
+
+    def test_personal_scope_finds_personal_item(self):
+        self.assertEqual(self.m.resolve("personal-item", scope="personal")["name"],
+                         "personal-item")
+
+    def test_all_scope_crosses_orgs(self):
+        self.assertEqual(self.m.resolve("other-org-item", scope="all")["name"],
+                         "other-org-item")
+
+
+# ------------------------------------------------------- scrub by prefix / as
+
+class TestScrubByPrefix(Base):
+    def test_bitwarden_own_credentials_are_dropped(self):
+        for k, v in (("BW_CLIENTID", "user.fake"), ("BW_CLIENTSECRET", "APIKEY"),
+                     ("BW_PASSWORD", "MASTER"), ("BW_CLIENT_ID", "a"),
+                     ("BW_CLIENT_SECRET", "b"), ("BW_BIN", "bw"),
+                     ("BW_ORG_ID", "org"), ("BW_SECRET", "OUTER")):
+            os.environ[k] = v
+        try:
+            env = self.m._child_env(False)
+            for k in ("BW_CLIENTID", "BW_CLIENTSECRET", "BW_PASSWORD",
+                      "BW_CLIENT_ID", "BW_CLIENT_SECRET", "BW_BIN",
+                      "BW_ORG_ID", "BW_SECRET"):
+                self.assertNotIn(k, env, f"{k} reached the child env")
+        finally:
+            for k in ("BW_CLIENTID", "BW_CLIENTSECRET", "BW_PASSWORD",
+                      "BW_CLIENT_ID", "BW_CLIENT_SECRET", "BW_BIN",
+                      "BW_ORG_ID", "BW_SECRET"):
+                os.environ.pop(k, None)
+
+    def test_stdin_clears_inherited_secret(self):
+        os.environ["BW_SECRET"] = "OUTER"
+        rec = Recorder([Proc(returncode=0)])
+        self.m.subprocess.run = rec
+        self.stub_resolve(value="VALUE")
+        try:
+            with self.assertRaises(SystemExit):
+                self.m.cmd_run(["svc", "--stdin", "--", "true"])
+        finally:
+            os.environ.pop("BW_SECRET", None)
+        _, env = rec.calls[0]
+        self.assertNotIn("BW_SECRET", env)
+
+
+class TestAsFamilies(Base):
+    def test_prefixed_names_refused(self):
+        for name in ("GLIBC_TUNABLES", "BW_MASTER_PW_CMD", "BW_PASSWORD",
+                     "OPENSSL_CONF", "XDG_CONFIG_HOME", "TMPDIR", "HOME",
+                     "LC_ALL", "BASH_FUNC_x"):
+            err = io.StringIO()
+            sys.stderr = err
+            self.expect_exit(
+                lambda n=name: self.m.cmd_run(["svc", "--as", n, "--", "true"]), 1)
+            self.assertIn("not allowed", err.getvalue())
+
+    def test_plain_app_name_allowed(self):
+        captured = {}
+        os.execvpe = lambda f, a, e: captured.update(env=e)
+        self.stub_resolve(value="VALUE")
+        self.m.cmd_run(["svc", "--as", "MY_TOKEN", "--", "true"])
+        self.assertEqual(captured["env"]["MY_TOKEN"], "VALUE")
+
+
+# ------------------------------------------------------------- resilience
+
+class TestListRetry(Base):
+    def test_retry_reuses_the_same_session(self):
+        calls = []
+
+        def fake_bw(args, session=None, check=True):
+            calls.append((args, session))
+            if len(calls) == 1:
+                return 0, ""
+            return 0, '[{"name": "svc"}]'
+
+        self.m._bw = fake_bw
+        got = self.m._list_json("SAME", "items")
+        self.assertEqual(got, [{"name": "svc"}])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual({c[1] for c in calls}, {"SAME"})
+
+    def test_session_only_failure_reports_accurately(self):
+        self.m._bw = lambda *a, **k: (0, "")
+        err = io.StringIO()
+        sys.stderr = err
+        self.expect_exit(lambda: self.m._list_json("SAME", "items"), 1)
+        msg = err.getvalue()
+        self.assertIn("unparseable output", msg)
+        self.assertNotIn("no master password source", msg)
+
+    def test_unlock_requires_an_unlocked_status(self):
+        self.m.CFG["BW_MASTER_PW_CMD"] = "printf pw"
+        self.m.subprocess.run = Recorder([
+            Proc(stdout="pw\n"),
+            Proc(stdout="BOGUS-TOKEN\n"),
+            Proc(stdout='{"status":"locked","serverUrl":"https://vault.example"}'),
+        ])
+        sys.stderr = io.StringIO()
+        self.expect_exit(self.m.unlock, 1)
+
+    def test_missing_master_password_binary_is_clean(self):
+        self.m.CFG["BW_MASTER_PW_CMD"] = "definitely-not-a-command"
+        err = io.StringIO()
+        sys.stderr = err
+        self.expect_exit(self.m._master_password, 1)
+        self.assertIn("command not found", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_config_perms_warning_on_the_read_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfgp = Path(d) / "config.env"
+            cfgp.write_text("BW_SERVER=https://vault.example\n")
+            os.chmod(cfgp, 0o644)
+            self.m.CONFIG_FILE = cfgp
+            self.m._PERMS_WARNED = False
+            os.environ["BW_SESSION"] = "S"
+            self.m._unlocked = lambda s: True
+            err = io.StringIO()
+            sys.stderr = err
+            try:
+                self.m.get_session()
+            finally:
+                os.environ.pop("BW_SESSION", None)
+            self.assertIn("0600", err.getvalue())
+
+    def test_allow_print_false_spellings(self):
+        for value in ("0", "false", "NO", "off"):
+            out = Pipe()
+            sys.stdout = out
+            self.m.CFG["BW_ALLOW_PRINT"] = value
+            self.expect_exit(lambda: self.m.emit_secret("x", True), 3)
+
+    def test_exec_permission_error_is_clean(self):
+        def boom(*a, **k):
+            raise PermissionError(13, "Permission denied")
+        os.execvpe = boom
+        self.stub_resolve(value="V")
+        err = io.StringIO()
+        sys.stderr = err
+        self.expect_exit(lambda: self.m.cmd_run(["svc", "--", "./x"]), 1)
+        self.assertIn("cannot exec", err.getvalue())
+
+    def test_safe_name_strips_c1_and_bidi(self):
+        self.assertEqual(self.m._safe_name("a\x9b31m"), "a?31m")
+        self.assertEqual(self.m._safe_name("a\u202egnp.exe"), "a?gnp.exe")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

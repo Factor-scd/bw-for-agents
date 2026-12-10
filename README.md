@@ -4,7 +4,7 @@ Single-file, pure-Python (stdlib only) helper for retrieving secrets from a
 self-hosted Bitwarden/Vaultwarden vault. Built for **agents** (AI coding agents,
 kanban workers, cron jobs) and humans alike.
 
-Version **4.1.0** — hardened secret handling. See
+Version **4.1.1** — hardened secret handling. See
 [Upgrading from 3.x](#upgrading-from-3x-breaking) before you deploy.
 
 ## Why this exists
@@ -92,6 +92,11 @@ this order:
 | 6 | interactive prompt | When stdin is a TTY |
 
 `bw-secrets` never writes a session token to disk and never prints one.
+
+`BW_MASTER_PW_CMD` is split with `shlex` and executed directly — there is no
+shell, so no pipes, no `~` expansion and no `$VAR`. Wrap it yourself if you need
+those (`BW_MASTER_PW_CMD='sh -c "pass show bw/master"'`). Its argv is visible in
+`ps`, so never put the password itself in it.
 
 ## Org scope is a filter, not a security boundary
 
@@ -183,7 +188,7 @@ Highest wins: environment variable > `~/.config/bw/config.env` (0600) > default.
 | `BW_MASTER_PW_CMD` | *(unset)* | Command printing the master password on stdout |
 | `BW_MASTER_PW_ENV` | *(unset)* | Name of an env var holding the password |
 | `BW_MASTER_PW_FILE` | *(unset)* | Plaintext password file — deprecated, warns |
-| `BW_SESSION` | *(unset)* | Pre-unlocked session token |
+| `BW_SESSION` | *(unset)* | Pre-unlocked session token — **environment only**, not a `config.env` key |
 | `BW_SESSION_FILE` | *(unset)* | File holding a session token — discouraged |
 | `BW_ALLOW_PRINT` | `1` | `0` disables `--print` entirely |
 
@@ -212,12 +217,12 @@ SECURITY RULES FOR THIS ENTIRE TASK
 - Keep every credential out of argv: no secret in a command line.
 
 STEP 1 — Install
-Clone the repo to a temp dir, run ./install.sh, then remove the clone:
-  git clone <repo-url> /tmp/bw-secrets-setup
-  cd /tmp/bw-secrets-setup && ./install.sh
-  cd / && rm -rf /tmp/bw-secrets-setup
+Clone the repo to a private temp dir, run ./install.sh, then remove exactly
+that dir (never a predictable /tmp path):
+  d="$(mktemp -d)" && git clone <repo-url> "$d" && (cd "$d" && ./install.sh)
+  rm -rf "$d"
 Confirm: ~/.local/bin/bw-secrets exists, is executable, and `bw-secrets --version`
-prints 4.1.0 or later.
+prints 4.1.1 or later.
 
 STEP 2 — Configure
 Create ~/.config/bw/config.env (chmod 600) with:
@@ -332,12 +337,18 @@ bw-secrets --version
 - **No session token on disk, and none on argv.** The token reaches `bw`
   through `BW_SESSION` — absent from `ps`, but readable by any same-uid
   process. That is a real limit, not a boundary.
+- **The server check proves the local `bw` profile, not the token.** Comparing
+  `BW_SERVER` with `bw status`'s `serverUrl` catches a profile pointed at the
+  wrong vault. A token minted by a different server is rejected by that server
+  (401), not by this comparison.
 - **`run` children get one secret, not the vault.** The session, the password
   and the password source are stripped from the child environment.
 - **No plaintext master password by default.** Use `BW_MASTER_PW_CMD` or a
   live session. The file path is a deprecated, warned-about fallback.
 - **The print gate exists for agent tool output.** A secret printed to a pipe is
   a secret in a transcript, and a pty is not evidence of a human. Use `run`.
+  `BW_ALLOW_PRINT` is a guardrail against accident, not a control: it lives in a
+  config file the same user can edit.
 - **Empty fields fail.** A missing custom field or a note with no password exits
   1 instead of handing the child a blank credential (`--allow-empty` overrides).
 - **Org scoping is a filter.** Bitwarden permissions are the boundary; narrow
@@ -353,6 +364,16 @@ bw-secrets --version
 | `bw-secrets unlock` printed `Session: abcd1234…` | Prints `Vault unlocked.` only |
 | `BW_MASTER_PW_FILE` defaulted to `~/.config/bw/master_pw` | Unset by default; must be explicit, and warns |
 | `bw … --session <token>` | `BW_SESSION` in the environment |
+
+### From 4.1.0 to 4.1.1
+
+| 4.1.0 | 4.1.1 |
+|---|---|
+| `--personal` / `--all` / the org filter were ignored by `get`/`env`/`run`/`org get` (regression) | scope is applied on every read path, not just `list` |
+| a `run` child kept Bitwarden's own `BW_CLIENTID`/`BW_CLIENTSECRET`/`BW_PASSWORD` | every `BW_*` name is scrubbed by prefix; an inherited `BW_SECRET` is cleared |
+| `--as GLIBC_TUNABLES` made ld.so echo the secret to stderr | loader/shell/locale families refused by prefix, not by a finite list |
+| an empty `bw list` retried via `unlock()` — fatal on session-only hosts | retries reuse the same session; unlock is a last resort |
+| `unlock` accepted a token `bw status` called locked | a session that is not reported unlocked is refused |
 
 ### From 4.0 to 4.1 (also breaking)
 
@@ -371,7 +392,7 @@ Scripts that did `$(bw-secrets get X)` should become
 
 ```bash
 git clone <repo-url>
-python3 tests/test_bw_secrets.py     # 50 offline tests, no vault needed
+python3 tests/test_bw_secrets.py     # 67 offline tests, no vault needed
 # edit bw-secrets, test against a live vault, commit, push
 ```
 

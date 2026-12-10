@@ -1,7 +1,7 @@
 ---
 name: bitwarden-secrets
 description: Retrieve secrets from a self-hosted Bitwarden/Vaultwarden vault with the bw-secrets helper, without printing them. Use when you need API keys, tokens, passwords, or database credentials. Hands the value to a child process; never writes it to stdout or argv.
-version: 4.0.0
+version: 4.1.1
 ---
 
 # Bitwarden Secrets Skill
@@ -22,13 +22,15 @@ Secure runtime access to a self-hosted Bitwarden/Vaultwarden vault for agents.
    your tool output, the transcript, and the model's context. `run` hands the
    value to a child process and prints nothing. Printing from `get`/`env` needs
    an explicit `--print` — a TTY is not a permission (ptys are everywhere).
-3. **Never put a secret on a command line.** Not in `curl -H "…$TOKEN"`, not in
-   `ssh -p`, not in `docker login -p`. argv is world-readable in `ps`. Expand
-   `$BW_SECRET` *inside* a shell the child runs.
+3. **Never put a secret on a command line.** Not in a `curl` header, not in an
+   `ssh` password flag, not in `docker login`'s password argument. A command
+   line is visible in `ps` output. Expand `$BW_SECRET` *inside* a shell the
+   child runs.
 4. **ALWAYS `bw sync` before reads** — the CLI serves a local cache; external
    updates are invisible until sync. `bw-secrets` does this automatically.
-5. **Look items up by id, never by name** — em-dash names cause silent 0-byte
-   responses from `bw get item`. `bw-secrets` handles this internally.
+5. **Never call `bw get item <name>`** — em-dash names cause silent 0-byte
+   responses. `bw-secrets` fetches the item list once and matches locally, by
+   exact name first (`--fuzzy` for substrings), so it never takes that path.
 6. **No session token on disk or argv.** `bw-secrets` keeps it in-process and
    passes it to `bw` through `BW_SESSION`. A `run` child does **not** inherit
    the session, the password, or the password command — only the one secret you
@@ -190,7 +192,8 @@ path, hand the path to the process, and delete it on exit.
 
 - Don't print a secret, or any fragment of one, "to verify" it — check the exit
   code or a length
-- Don't pass a secret as a command-line argument (`-H`, `-p`, `--token=`)
+- Don't pass a secret as a command-line argument (a header, a password flag, a
+  `--token=…` value)
 - Don't write secrets to `.env`, config files, notes, or the repo
 - Don't write a session token to disk
 - Don't put a secret in a commit, an issue, or a chat message
@@ -219,5 +222,5 @@ path, hand the path to the process, and delete it on exit.
 
 Repo: `agent/secrets/bw-for-agents` (self-hosted GitLab).
 Single-file tool: `bw-secrets` (pure Python 3, stdlib only).
-Tests: `python3 tests/test_bw_secrets.py` (50 offline tests, mocked `bw`).
+Tests: `python3 tests/test_bw_secrets.py` (67 offline tests, mocked `bw`).
 Install: `./install.sh` → `~/.local/bin/bw-secrets`.

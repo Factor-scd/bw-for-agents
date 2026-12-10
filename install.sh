@@ -25,6 +25,7 @@ if [[ -f "${SRC_DIR}/tests/test_bw_secrets.py" ]]; then
     else
       trap - EXIT
       echo "WARNING: offline tests failed — log kept at ${TESTLOG}" >&2
+      TEST_FAILED=1
     fi
   else
     echo "WARNING: could not create a temp file; skipping the offline tests" >&2
@@ -80,3 +81,5 @@ fi
 echo
 echo "Next: set BW_SERVER, BW_ORG_ID and BW_MASTER_PW_CMD in ${CONFIG}"
 echo "Then: bw-secrets doctor"
+# The install itself is done; a failed smoke test must still fail the run.
+exit "${TEST_FAILED:-0}"
