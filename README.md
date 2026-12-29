@@ -6,7 +6,7 @@ without printing them. It wraps the Bitwarden CLI (`bw`) in a single Python
 file with no third-party Python dependencies. The default way to read a secret
 is `run`: hand it directly to the process that needs it, not to a tool transcript.
 
-**Version 4.1.1** · [Quick start](#quick-start) ·
+**Version 4.1.1** · [Quick start](#quick-start) · [Usage](#usage) ·
 [Agent onboarding](#agent-onboarding-copy-paste-prompt) ·
 [Upgrading](#upgrading)
 
@@ -18,6 +18,51 @@ is `run`: hand it directly to the process that needs it, not to a tool transcrip
   from a credential helper without a plaintext master-password file.
 - **Inspect access without showing values.** List items and collections, or run
   `doctor` to audit what the Bitwarden account can actually read.
+
+## Agent onboarding (copy-paste prompt)
+
+Give this block to the agent that will install and use `bw-secrets`.
+
+````text
+Set up bw-secrets, a wrapper around the Bitwarden CLI. Work through these
+steps in order and report actual results. Stop at the first blocker.
+
+SECURITY RULES
+- Never print, log, or paste a secret, master password, or session token.
+  No prefixes or suffixes. Verify with exit status or a byte count only.
+- Use bw-secrets run. Never use --print with get, env, or org get. Do not put
+  a secret in argv, shell tracing, a config file, or a temporary file.
+- Do not ask the user to send a credential in chat. If the initial Bitwarden
+  CLI login is needed, have the user do it in a private terminal.
+
+1. Install from the reviewed repository checkout with ./install.sh. Check
+   that Python 3 and bw are available, ~/.local/bin is on PATH, and
+   bw-secrets --version reports the version you installed (4.1.1 here).
+2. Use ~/.config/bw/config.env (mode 0600). Preserve unrelated settings. Set
+   BW_SERVER to the expected server, BW_ORG_ID to the intended org ID, and
+   BW_ALLOW_PRINT=0. Set BW_ACCOUNT_EMAIL if you know the expected account.
+   For unattended use, set BW_MASTER_PW_CMD to an existing trusted credential
+   helper or use a live BW_SESSION supplied in the environment. Ask for setup
+   details if missing, never for the password itself. Do not create a
+   plaintext password or session file.
+3. Run bw-secrets status and check that serverUrl and userEmail match the
+   intended profile. This is not an unlock check. Run bw-secrets org list if
+   you need to discover the org ID, then bw-secrets org collections.
+4. Pick a known item with a non-empty password in the intended scope. Replace
+   "Known item" with its exact name. Check retrieval and the environment scrub:
+   bw-secrets run "Known item" -- python3 -c 'import os, sys; sys.exit(not os.environ.get("BW_SECRET") or "BW_SESSION" in os.environ)'
+   Expect exit 0. Do not show the value or change this to an echo.
+5. Run bw-secrets get "Known item" without --print. Expect exit 3 and no
+   secret output. An unknown item returns 1; duplicate exact matches return
+   2. Don't assume a short name is ambiguous or broaden access to force a match.
+6. Run bw-secrets sync, then bw-secrets doctor. Check for stale-cache warnings,
+   unexpected orgs or collections, and nonzero outside-org or personal counts.
+   The org filter is not a boundary; narrow the account's Bitwarden permissions
+   if it has access it doesn't need.
+
+Report installation, profile, retrieval, print-gate result, and access-audit
+findings. Do not claim you tested an exit code you didn't observe.
+````
 
 ## Quick start
 
@@ -72,6 +117,92 @@ The installer uses Bash.
    ```
 
    If you only use the personal vault, add `--personal` to both commands.
+
+## Usage
+
+Every read is scoped to the org named by `BW_ORG_ID` unless you pass
+`--collection`, `--personal`, or `--all`. The examples assume that org is set.
+
+### Deliver a secret to a command
+
+```bash
+# The child shell expands $BW_SECRET itself, so the value never enters argv
+bw-secrets run "Deploy token" -- sh -c 'curl -sS -H "Authorization: token $BW_SECRET" https://api.example.com/v1/user'
+
+# Name the variable the program expects (BW_SECRET is set too)
+bw-secrets run "Deploy token" --as DEPLOY_TOKEN -- ./deploy.sh
+
+# Hand the value over on stdin for tools that support --password-stdin
+bw-secrets run "Registry password" --stdin -- docker login -u ci --password-stdin registry.example.com
+
+# Another field, a custom field, and a specific collection
+bw-secrets run "Server" custom:SSH_PASS --collection Infrastructure -- ./script.sh
+```
+
+`run` exits with the child's status, and the child inherits neither `BW_SESSION`
+nor the master-password source. With `--stdin` the value arrives with a trailing
+newline. Never build a secret into an option or header argument yourself — that
+puts it in `ps` output.
+
+### Capture a non-secret field
+
+Usernames, URLs, and notes are metadata, so holding one in a shell variable is
+fine:
+
+```bash
+USER=$(bw-secrets run "My server" username -- sh -c 'printf %s "$BW_SECRET"')
+```
+
+A password stays in the child's environment or on its stdin — not in a variable,
+a file, or a command line.
+
+### Discover items and audit access
+
+```bash
+bw-secrets list                      # names, types, IDs in the configured org scope
+bw-secrets list deploy --all         # case-insensitive substring search, every scope
+bw-secrets org list                  # organizations and IDs (to find BW_ORG_ID)
+bw-secrets org collections           # collections in the configured org
+bw-secrets org items Infrastructure  # item metadata for one collection
+bw-secrets doctor                    # what this account can actually read
+```
+
+### Use a personal-vault item
+
+```bash
+bw-secrets run "Home router" --personal -- ./script.sh
+```
+
+`--all` removes the scope filter entirely. Neither flag changes what Bitwarden
+lets the account read.
+
+### Print a value for a human
+
+`--print` is always required, and `BW_ALLOW_PRINT=0` disables it outright. When
+a person genuinely needs the value:
+
+```bash
+bw-secrets get "Deploy token" --print
+bw-secrets env "Deploy token" --print     # prints DEPLOY_TOKEN=...
+bw-secrets get "Deploy token" json --print
+```
+
+Keep this out of agent transcripts and logs; programmatic readers use `run`.
+
+### From Python
+
+Call the tool as a child process and keep the value in memory:
+
+```python
+import os, subprocess
+
+token = subprocess.run(
+    ["bw-secrets", "run", "my-token", "--", "sh", "-c", 'printf %s "$BW_SECRET"'],
+    capture_output=True, text=True, check=True, env={**os.environ},
+).stdout
+```
+
+Never print, log, or write the result to disk.
 
 ## Security model
 
@@ -254,51 +385,6 @@ links at either file path are refused.
 shell expansion of `$VAR` or `~`, and no pipes or redirects. Use a dedicated
 helper script if you need shell logic. Keep the password itself out of any
 command arguments, and make sure the helper never logs it to stderr.
-
-## Agent onboarding (copy-paste prompt)
-
-Give this block to the agent that will install and use `bw-secrets`.
-
-````text
-Set up bw-secrets, a wrapper around the Bitwarden CLI. Work through these
-steps in order and report actual results. Stop at the first blocker.
-
-SECURITY RULES
-- Never print, log, or paste a secret, master password, or session token.
-  No prefixes or suffixes. Verify with exit status or a byte count only.
-- Use bw-secrets run. Never use --print with get, env, or org get. Do not put
-  a secret in argv, shell tracing, a config file, or a temporary file.
-- Do not ask the user to send a credential in chat. If the initial Bitwarden
-  CLI login is needed, have the user do it in a private terminal.
-
-1. Install from the reviewed repository checkout with ./install.sh. Check
-   that Python 3 and bw are available, ~/.local/bin is on PATH, and
-   bw-secrets --version reports the version you installed (4.1.1 here).
-2. Use ~/.config/bw/config.env (mode 0600). Preserve unrelated settings. Set
-   BW_SERVER to the expected server, BW_ORG_ID to the intended org ID, and
-   BW_ALLOW_PRINT=0. Set BW_ACCOUNT_EMAIL if you know the expected account.
-   For unattended use, set BW_MASTER_PW_CMD to an existing trusted credential
-   helper or use a live BW_SESSION supplied in the environment. Ask for setup
-   details if missing, never for the password itself. Do not create a
-   plaintext password or session file.
-3. Run bw-secrets status and check that serverUrl and userEmail match the
-   intended profile. This is not an unlock check. Run bw-secrets org list if
-   you need to discover the org ID, then bw-secrets org collections.
-4. Pick a known item with a non-empty password in the intended scope. Replace
-   "Known item" with its exact name. Check retrieval and the environment scrub:
-   bw-secrets run "Known item" -- python3 -c 'import os, sys; sys.exit(not os.environ.get("BW_SECRET") or "BW_SESSION" in os.environ)'
-   Expect exit 0. Do not show the value or change this to an echo.
-5. Run bw-secrets get "Known item" without --print. Expect exit 3 and no
-   secret output. An unknown item returns 1; duplicate exact matches return
-   2. Don't assume a short name is ambiguous or broaden access to force a match.
-6. Run bw-secrets sync, then bw-secrets doctor. Check for stale-cache warnings,
-   unexpected orgs or collections, and nonzero outside-org or personal counts.
-   The org filter is not a boundary; narrow the account's Bitwarden permissions
-   if it has access it doesn't need.
-
-Report installation, profile, retrieval, print-gate result, and access-audit
-findings. Do not claim you tested an exit code you didn't observe.
-````
 
 ## Upgrading
 
