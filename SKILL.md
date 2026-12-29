@@ -1,7 +1,7 @@
 ---
 name: bitwarden-secrets
 description: Retrieve secrets from a self-hosted Bitwarden/Vaultwarden vault with the bw-secrets helper, without printing them. Use when you need API keys, tokens, passwords, or database credentials. Hands the value to a child process; never writes it to stdout or argv.
-version: 4.1.1
+version: 4.2.0
 ---
 
 # Bitwarden Secrets Skill
@@ -38,6 +38,10 @@ Secure runtime access to a self-hosted Bitwarden/Vaultwarden vault for agents.
 7. **Never print part of a secret to prove you fetched it.** Prefix/suffix
    fragments are still disclosure. Check the exit code, the byte length, or a
    hash.
+8. **Create org-scoped by default, too.** `bw-secrets create <name> --collection
+   <coll>` puts the item in a collection of the org named by `BW_ORG_ID`; pass
+   `--personal` only when the personal vault is genuinely the target. The value
+   comes from stdin or a hidden prompt — there is no value flag on purpose.
 
 ## Master credential: encrypted at rest
 
@@ -77,6 +81,11 @@ bw-secrets org get Infrastructure <name> [field] [--print]
 # Metadata only (names, types, ids — no secret values)
 bw-secrets list [search]
 bw-secrets org items Infrastructure [search]
+
+# Create an item (org-scoped by default; value from stdin or a hidden prompt)
+printf '%s' "$NEW_VALUE" | bw-secrets create <name> --collection Infrastructure \
+  [--username <user>] [--url <url>] [--field custom:<name>]
+bw-secrets create <name> --personal      # explicit personal-vault opt-out
 
 # Discovery and audit
 bw-secrets org list
@@ -119,6 +128,28 @@ whatever Bitwarden has granted it, in every org and in its own personal vault.
 The actual boundary is the account's collection permissions: one dedicated user
 per agent, read-only role, only the collections it needs. Run
 `bw-secrets doctor` to see whether the account is wider than that.
+
+## Creating an item
+
+`bw-secrets create <name> --collection <coll>` creates a login item in a
+collection of the org named by `BW_ORG_ID` — creates are org-scoped by default,
+exactly like reads. There is no default collection: an org item that belongs to
+no collection is invisible to org-scoped reads, so `--collection` is required in
+org scope. `--collection` may name a collection in another org (the item goes to
+that org); `--personal` creates in the personal vault and is the explicit
+opt-out.
+
+The value comes from stdin, or a hidden double prompt on a TTY — there is no
+value flag, because argv is visible in `ps`. It is piped to `bw create item` as
+base64 JSON on stdin. `--field custom:NAME` stores it in a custom field;
+otherwise it is the login password. `--username`, `--url` and `--notes` carry
+the rest of the login.
+
+An exact-name twin in the same collection is refused (`--allow-duplicate`
+overrides): duplicates make every read ambiguous (exit 2). Output is one line,
+`created: <name> [<id>] in <where>`; `--quiet` silences it. `bw`'s response —
+which contains the value — is never echoed, and if the server drops the
+collection or org, create warns instead of claiming success.
 
 ## Canonical patterns
 
@@ -197,6 +228,7 @@ path, hand the path to the process, and delete it on exit.
 ### DO
 
 - Use `bw-secrets run` and let the child process read `$BW_SECRET`
+- Create items with `bw-secrets create <name> --collection <coll>` and pipe the value on stdin
 - Quote `$BW_SECRET` inside `sh -c '…'` so expansion happens in the child
 - Use `--stdin` for tools that accept `--password-stdin`
 - Sync before every read (automatic in `bw-secrets`)
@@ -238,5 +270,5 @@ path, hand the path to the process, and delete it on exit.
 
 Repo: `agent/secrets/bw-for-agents` (self-hosted GitLab).
 Single-file tool: `bw-secrets` (pure Python 3, stdlib only).
-Tests: `python3 tests/test_bw_secrets.py` (67 offline tests, mocked `bw`).
+Tests: `python3 tests/test_bw_secrets.py` (92 offline tests, mocked `bw`).
 Install: `./install.sh` → `~/.local/bin/bw-secrets`.

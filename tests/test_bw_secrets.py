@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Offline tests for bw-secrets v4.1.
+"""Offline tests for bw-secrets v4.2.
 
 No vault, no network, no real secrets: every `bw` invocation is mocked.
 Run: python3 tests/test_bw_secrets.py
 """
+import base64
 import importlib.machinery
 import importlib.util
 import io
@@ -696,6 +697,214 @@ class TestListRetry(Base):
     def test_safe_name_strips_c1_and_bidi(self):
         self.assertEqual(self.m._safe_name("a\x9b31m"), "a?31m")
         self.assertEqual(self.m._safe_name("a\u202egnp.exe"), "a?gnp.exe")
+
+
+# ---------------------------------------------------------------- create
+
+class TestCreate(Base):
+    COLLS = [{"id": "c-1", "organizationId": "org-1", "name": "Infra"},
+             {"id": "c-2", "organizationId": "org-2", "name": "Elsewhere"}]
+    ITEMS = [{"id": "i-1", "name": "api-key", "collectionIds": ["c-1"]},
+             {"id": "i-2", "name": "personal-one", "collectionIds": []}]
+
+    def setUp(self):
+        super().setUp()
+        self.m.CFG["BW_ORG_ID"] = "org-1"
+        self.m.check_config_perms = lambda: None
+        self.m.get_session = lambda: "S"
+        self.m.sync = lambda s: None
+        self.m.list_collections = lambda s: self.COLLS
+        self.m.list_items = lambda s: self.ITEMS
+        self.created = {}
+        self.calls = []
+        self.create_rc = 0
+        self.create_out = None
+        self.create_err = ""
+
+        def fake_bw_raw(args, session=None, input_text=None):
+            self.calls.append((list(args), session, input_text))
+            if list(args)[:2] == ["create", "item"]:
+                payload = json.loads(base64.b64decode(input_text).decode())
+                self.created = payload
+                if self.create_rc != 0:
+                    return self.create_rc, self.create_out or "", self.create_err
+                out = self.create_out if self.create_out is not None else json.dumps({
+                    "id": "new-1", "name": payload["name"],
+                    "organizationId": payload["organizationId"],
+                    "collectionIds": payload["collectionIds"]})
+                return 0, out, ""
+            return 0, "", ""
+
+        self.m._bw_raw = fake_bw_raw
+        self.out = Pipe()
+        self.err = io.StringIO()
+        sys.stdout = self.out
+        sys.stderr = self.err
+        self.orig_stdin = sys.stdin
+        sys.stdin = io.StringIO("s3cr3t\n")
+
+    def tearDown(self):
+        sys.stdin = self.orig_stdin
+        super().tearDown()
+
+    def test_org_scope_default_requires_a_collection(self):
+        self.expect_exit(lambda: self.m.cmd_create(["new-item"]), 1)
+        self.assertIn("must belong to a collection", self.err.getvalue())
+        self.assertEqual(self.calls, [])
+
+    def test_creates_in_org_collection_by_default(self):
+        self.m.cmd_create(["New item", "--collection", "Infra"])
+        self.assertEqual(self.created["organizationId"], "org-1")
+        self.assertEqual(self.created["collectionIds"], ["c-1"])
+        self.assertEqual(self.created["login"]["password"], "s3cr3t")
+        self.assertEqual(self.created["type"], 1)
+        self.assertIn("created: New item [new-1]", self.out.getvalue())
+
+    def test_secret_never_reaches_argv(self):
+        self.m.cmd_create(["New item", "--collection", "Infra"])
+        args, session, send = self.calls[0]
+        self.assertEqual(args, ["create", "item"])
+        self.assertEqual(session, "S")
+        self.assertNotIn("s3cr3t", " ".join(args))
+        self.assertNotIn("s3cr3t", send)
+
+    def test_personal_flag_creates_in_personal_vault(self):
+        self.m.cmd_create(["Personal item", "--personal"])
+        self.assertIsNone(self.created["organizationId"])
+        self.assertEqual(self.created["collectionIds"], [])
+        self.assertIn("personal vault", self.out.getvalue())
+
+    def test_collection_can_be_outside_default_org(self):
+        self.m.cmd_create(["Other item", "--collection", "Elsewhere"])
+        self.assertEqual(self.created["organizationId"], "org-2")
+        self.assertEqual(self.created["collectionIds"], ["c-2"])
+
+    def test_collection_and_personal_conflict(self):
+        self.expect_exit(lambda: self.m.cmd_create(
+            ["x", "--collection", "Infra", "--personal"]), 1)
+        self.assertIn("mutually exclusive", self.err.getvalue())
+
+    def test_unknown_collection_dies(self):
+        self.expect_exit(lambda: self.m.cmd_create(
+            ["x", "--collection", "Nope"]), 1)
+        self.assertIn("not found", self.err.getvalue())
+        self.assertEqual(self.created, {})
+
+    def test_bw_org_id_unset_is_explained(self):
+        self.m.CFG["BW_ORG_ID"] = ""
+        self.expect_exit(lambda: self.m.cmd_create(["x"]), 1)
+        self.assertIn("BW_ORG_ID is not set", self.err.getvalue())
+
+    def test_duplicate_in_collection_is_refused(self):
+        self.expect_exit(lambda: self.m.cmd_create(
+            ["API-KEY", "--collection", "Infra"]), 1)
+        self.assertIn("already exists", self.err.getvalue())
+        self.assertEqual(self.created, {})
+
+    def test_allow_duplicate_overrides_the_guard(self):
+        self.m.cmd_create(["API-KEY", "--collection", "Infra", "--allow-duplicate"])
+        self.assertEqual(self.created["name"], "API-KEY")
+
+    def test_same_name_elsewhere_is_not_a_duplicate(self):
+        self.m.cmd_create(["api-key", "--collection", "Elsewhere"])
+        self.assertEqual(self.created["collectionIds"], ["c-2"])
+
+    def test_empty_stdin_is_refused(self):
+        sys.stdin = io.StringIO("")
+        self.expect_exit(lambda: self.m.cmd_create(
+            ["x", "--collection", "Infra"]), 1)
+        self.assertIn("empty secret", self.err.getvalue())
+        self.assertEqual(self.created, {})
+
+    def test_trailing_newline_is_trimmed(self):
+        sys.stdin = io.StringIO("line-value\r\n")
+        self.m.cmd_create(["x", "--collection", "Infra"])
+        self.assertEqual(self.created["login"]["password"], "line-value")
+
+    def test_tty_prompt_path_creates_with_hidden_input(self):
+        sys.stdin = FakeTTY()
+        orig = self.m.getpass.getpass
+        answers = iter(["typed-secret", "typed-secret"])
+        self.m.getpass.getpass = lambda prompt="": next(answers)
+        try:
+            self.m.cmd_create(["x", "--collection", "Infra"])
+        finally:
+            self.m.getpass.getpass = orig
+        self.assertEqual(self.created["login"]["password"], "typed-secret")
+
+    def test_tty_prompt_mismatch_creates_nothing(self):
+        sys.stdin = FakeTTY()
+        orig = self.m.getpass.getpass
+        answers = iter(["one", "two"])
+        self.m.getpass.getpass = lambda prompt="": next(answers)
+        try:
+            self.expect_exit(lambda: self.m.cmd_create(
+                ["x", "--collection", "Infra"]), 1)
+        finally:
+            self.m.getpass.getpass = orig
+        self.assertEqual(self.created, {})
+
+    def test_custom_field_holds_the_secret(self):
+        self.m.cmd_create(["x", "--collection", "Infra", "--field", "custom:API_KEY"])
+        self.assertIsNone(self.created["login"]["password"])
+        self.assertEqual(self.created["fields"],
+                         [{"name": "API_KEY", "value": "s3cr3t", "type": 1}])
+
+    def test_metadata_flags_are_carried(self):
+        self.m.cmd_create(["x", "--collection", "Infra", "--username", "svc",
+                           "--url", "https://api.example", "--notes", "n"])
+        self.assertEqual(self.created["login"]["username"], "svc")
+        self.assertEqual(self.created["login"]["uris"],
+                         [{"match": None, "uri": "https://api.example"}])
+        self.assertEqual(self.created["notes"], "n")
+
+    def test_bad_field_is_refused(self):
+        self.expect_exit(lambda: self.m.cmd_create(
+            ["x", "--collection", "Infra", "--field", "username"]), 1)
+        self.assertIn("--field must be", self.err.getvalue())
+
+    def test_failure_scrubs_the_secret_from_bw_stderr(self):
+        self.create_rc = 1
+        self.create_err = "bad json with password s3cr3t"
+        self.create_out = '{"login":{"password":"s3cr3t"}}'
+        self.expect_exit(lambda: self.m.cmd_create(
+            ["x", "--collection", "Infra"]), 1)
+        msg = self.err.getvalue()
+        self.assertNotIn("s3cr3t", msg)
+        self.assertIn("***", msg)
+
+    def test_dropped_collection_is_warned_about(self):
+        self.create_out = json.dumps({"id": "new-2", "organizationId": "org-1",
+                                      "collectionIds": []})
+        self.m.cmd_create(["x", "--collection", "Infra"])
+        self.assertIn("not in collection 'Infra'", self.err.getvalue())
+
+    def test_wrong_org_is_warned_about(self):
+        self.create_out = json.dumps({"id": "new-3", "organizationId": "org-9",
+                                      "collectionIds": ["c-1"]})
+        self.m.cmd_create(["x", "--collection", "Infra"])
+        self.assertIn("belongs to org 'org-9'", self.err.getvalue())
+
+    def test_quiet_suppresses_the_created_line(self):
+        self.m.cmd_create(["x", "--collection", "Infra", "--quiet"])
+        self.assertEqual(self.out.getvalue(), "")
+
+    def test_parse_rejects_bad_arguments(self):
+        self.expect_exit(lambda: self.m.cmd_create(["x", "--bogus"]), 1)
+        self.expect_exit(lambda: self.m.cmd_create(["x", "--collection"]), 1)
+        self.expect_exit(lambda: self.m.cmd_create(["a", "b"]), 1)
+        self.expect_exit(lambda: self.m.cmd_create([]), 1)
+
+
+class TestFindCollection(Base):
+    def test_prefers_the_target_org(self):
+        colls = [{"id": "c-a", "organizationId": "org-1", "name": "Infra"},
+                 {"id": "c-b", "organizationId": "org-2", "name": "infra"}]
+        self.assertEqual(self.m.find_collection(colls, "Infra", "org-2")["id"], "c-b")
+        self.assertEqual(self.m.find_collection(colls, "INFRA")["id"], "c-a")
+
+    def test_missing_returns_none(self):
+        self.assertIsNone(self.m.find_collection([], "x"))
 
 
 if __name__ == "__main__":

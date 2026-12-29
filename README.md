@@ -2,11 +2,12 @@
 
 `bw-secrets` lets agents and scripts use credentials from a self-hosted
 Bitwarden or [Vaultwarden](https://github.com/dani-garcia/vaultwarden) vault
-without printing them. It wraps the Bitwarden CLI (`bw`) in a single Python
-file with no third-party Python dependencies. The default way to read a secret
-is `run`: hand it directly to the process that needs it, not to a tool transcript.
+without printing them, and create items in the configured organization. It wraps
+the Bitwarden CLI (`bw`) in a single Python file with no third-party Python
+dependencies. The default way to read a secret is `run`: hand it directly to the
+process that needs it, not to a tool transcript.
 
-**Version 4.1.1** · [Quick start](#quick-start) · [Usage](#usage) ·
+**Version 4.2.0** · [Quick start](#quick-start) · [Usage](#usage) ·
 [Agent onboarding](#agent-onboarding-copy-paste-prompt) ·
 [Upgrading](#upgrading)
 
@@ -18,6 +19,9 @@ is `run`: hand it directly to the process that needs it, not to a tool transcrip
   from a credential helper without a plaintext master-password file.
 - **Inspect access without showing values.** List items and collections, or run
   `doctor` to audit what the Bitwarden account can actually read.
+- **Create org-scoped by default.** `create` places the item in a collection of
+  the org named by `BW_ORG_ID` and reads the value from stdin or a hidden
+  prompt — never from argv.
 
 ## Agent onboarding (copy-paste prompt)
 
@@ -37,7 +41,7 @@ SECURITY RULES
 
 1. Install from the reviewed repository checkout with ./install.sh. Check
    that Python 3 and bw are available, ~/.local/bin is on PATH, and
-   bw-secrets --version reports the version you installed (4.1.1 here).
+   bw-secrets --version reports the version you installed (4.2.0 here).
 2. Use ~/.config/bw/config.env (mode 0600). Preserve unrelated settings. Set
    BW_SERVER to the expected server, BW_ORG_ID to the intended org ID, and
    BW_ALLOW_PRINT=0. Set BW_ACCOUNT_EMAIL if you know the expected account.
@@ -167,6 +171,34 @@ bw-secrets org items Infrastructure  # item metadata for one collection
 bw-secrets doctor                    # what this account can actually read
 ```
 
+### Create an item
+
+`create` is org-scoped by default, same as the read path: the item goes into a
+collection of the org named by `BW_ORG_ID` (an org item that sits in no
+collection is invisible to org-scoped reads, so `--collection` is required
+there). `--collection` picks the collection — and its org, even if that isn't
+`BW_ORG_ID`; `--personal` creates in the personal vault instead. The value comes
+from stdin or a hidden TTY prompt; there is no `--value` flag on purpose.
+
+```bash
+# Login item in a collection of the configured org
+printf '%s' "$NEW_TOKEN" | bw-secrets create "Deploy token" --collection Infrastructure \
+  --username ci --url https://deploy.example
+
+# Store the value in a custom field instead of the login password
+bw-secrets create "API key" --collection Infrastructure --field custom:API_KEY < key.txt
+
+# Personal vault — the explicit opt-out
+bw-secrets create "Home router" --personal --username admin
+```
+
+`create` prints only `created: <name> [<id>] in <collection>`; `bw`'s response
+(which contains the value) is never echoed, and failures are scrubbed of it. An
+exact-name twin in the same place is refused — it would make reads ambiguous
+(exit 2) — unless you pass `--allow-duplicate`. If the server returns the item
+without the requested collection or org, `create` warns rather than pretending
+it worked.
+
 ### Use a personal-vault item
 
 ```bash
@@ -235,6 +267,13 @@ credentials, and any old `BW_SECRET`. It also removes the variable named by
 - **Organization scope is a filter, not an authorization boundary.** `--all`
   can see every item the account can read, including other organizations and
   its personal vault. The account's Bitwarden permissions define the boundary.
+- **Creating never leaks the value either.** `create` takes the secret from stdin
+  or a hidden prompt — there is no flag for it — and pipes the base64-encoded
+  item to `bw create item` on stdin, so the value never appears in `ps`. `create`
+  is org-scoped like reads (`BW_ORG_ID`; `--collection` required, `--personal` to
+  opt out), refuses an exact-name twin in the same place, and prints only
+  `created: <name> [<id>] in <where>` — never `bw`'s response, which contains
+  the value. `bw`'s own error text is scrubbed of the value before it is shown.
 
 ## Recommended deployment for agents
 
@@ -295,6 +334,7 @@ item name and, for `run`, before the required `--` separator.
 | `run <name> [field] [options] -- <command> [args...]` | Inject the chosen value without printing it. Default field: `password`. |
 | `get <name> [field] [options] --print` | Print one field or, with `--json`, the full item. Human opt-in only. |
 | `env <name> [field] [options] --print` | Print `KEY=value`. `KEY` comes from the uppercased item name with non-`A–Z`, non-digit, non-underscore characters replaced by `_`. The output isn't shell-escaped; don't source it. |
+| `create <name> [--collection <name>] [--personal] [--username <user>] [--url <url>] [--notes <text>] [--field password\|custom:<name>] [--allow-duplicate] [--quiet]` | Create a login item; value from stdin or a hidden prompt. Org-scoped by default: needs `--collection` in `BW_ORG_ID`; `--personal` opts out. Prints `created: <name> [<id>] in <where>`. |
 | `list [search] [--collection <name>] [--personal or --all]` | List names, types, and IDs; optional case-insensitive substring search. |
 | `org list` | List visible organizations and their IDs. |
 | `org collections [org-id]` | List collections in the specified org or `BW_ORG_ID` if omitted. |
@@ -304,7 +344,7 @@ item name and, for `run`, before the required `--` separator.
 | `sync` | Refresh the local vault cache. A nonzero exit from `bw sync` warns that cached values may be stale; it doesn't by itself make the wrapper fail. |
 | `status` | Show `bw status` output without unlocking. |
 | `unlock` | Check that a session can be reused or obtained. Prints only a confirmation on success; it doesn't export a session to your shell. |
-| `--help`, `--version` | Show CLI help or the installed version (`4.1.1` for this release). |
+| `--help`, `--version` | Show CLI help or the installed version (`4.2.0` for this release). |
 
 ### Match, select, and deliver a value
 
@@ -393,6 +433,7 @@ command arguments, and make sure the helper never logs it to stderr.
 | **3.x** | Replace stdout or `$(bw-secrets get …)` workflows with `run` and a consumer that reads its environment or stdin. `unlock` no longer shows a token fragment, and the wrapper sends sessions to `bw` via `BW_SESSION`, not argv. Migrate `~/.config/bw/master_pw` to a trusted password command, verify retrieval, then remove the old plaintext file; v4 no longer uses it by default. |
 | **4.0.x** | A TTY no longer bypasses the print gate. Use exact names or opt into `--fuzzy`; handle empty-field errors or intentionally pass `--allow-empty`. Check `BW_SERVER` and the optional account pin. `run` scrubs vault variables; only trusted children that need the original environment should use `--pass-env`. |
 | **4.1.0** | 4.1.1 restores default org, `--personal`, and `--all` filtering on `get`, `env`, and `run` when no explicit collection is selected. `run` now drops all inherited `BW_*` variables by prefix and rejects more sensitive `--as` names. Unparseable list output is retried using the same session first, and newly unlocked sessions must be reported as unlocked by `bw`. |
+| **4.1.1** | 4.2.0 adds `create` (org-scoped by default; value from stdin or a hidden prompt). No breaking changes to existing commands. |
 
 ## Development and license
 
@@ -400,5 +441,5 @@ command arguments, and make sure the helper never logs it to stderr.
 python3 tests/test_bw_secrets.py
 ```
 
-The suite runs **67 offline tests** with mocked `bw`; no live vault is needed.
+The suite runs **92 offline tests** with mocked `bw`; no live vault is needed.
 See [SKILL.md](SKILL.md) for the agent-facing usage guide. [MIT License](LICENSE).
