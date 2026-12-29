@@ -442,4 +442,6 @@ python3 tests/test_bw_secrets.py
 ```
 
 The suite runs **92 offline tests** with mocked `bw`; no live vault is needed.
-See [SKILL.md](SKILL.md) for the agent-facing usage guide. [MIT License](LICENSE).
+See [SKILL.md](SKILL.md) for the agent-facing usage guide, and
+[skills/](skills/README.md) for task-specific skills (setup, retrieve, create,
+audit) that an agent can import one by one. [MIT License](LICENSE).

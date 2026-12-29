@@ -272,3 +272,4 @@ Repo: `agent/secrets/bw-for-agents` (self-hosted GitLab).
 Single-file tool: `bw-secrets` (pure Python 3, stdlib only).
 Tests: `python3 tests/test_bw_secrets.py` (92 offline tests, mocked `bw`).
 Install: `./install.sh` → `~/.local/bin/bw-secrets`.
+Task-specific skills: `skills/` — setup, retrieve, create, audit; import a folder or see `skills/README.md`.
